@@ -18,4 +18,4 @@ obj_counts_err_slits_lin.fits
 
 # OS/editor files
 .DS_Store
-scripts/combined_best_fit_corner.pdf
+# scripts/combined_best_fit_corner.pdf
