@@ -1,26 +1,19 @@
-# import os
-# os.chdir('../')
-
 import json
 import yaml
 import joblib
 import numpy as np
 import pandas as pd
-import matplotlib.pyplot as plt
 from pathlib import Path
 from adjustText import adjust_text
-from astropy.io import fits
 from astropy.visualization import make_lupton_rgb # Creating color RGB images
-            
-from data_prep.image.read_and_cutout import read_subaru_img_wcs, cutoutimg
-# from data_prep.spec.read_and_cutout  import readinfodat
+
 from core.fitting_result_utils import complete_fit_params
 from core.plot_corner  import read_post
 
 from summary.survey_not_overlaps import find_not_overlaps
-from summary.survey_bad_g1g2 import check_g1g2_post
 
 from klm.safe_plot import setup; setup() # must before plt
+import matplotlib.pyplot as plt
 plt.style.use('default')
 plt.rcParams.update({
     "font.family": "sans-serif",
@@ -28,6 +21,55 @@ plt.rcParams.update({
     "font.serif": "Helvetica",
 })
 
+
+
+def select_g1g2_post(samples, config_filename,
+                     line_species=('O2', 'O2', 'O2', 'Hg', 'Hg', 'Hg')):
+    """Down-select/decide each posterior and mark g1/g2 as 'ok' or 'bad'.
+
+    Return 'ERROR' if the sample and configuration parameter counts disagree.
+    Other parameters have no shear status (None).
+    """
+    # Adjustable parameters
+    N_SIGMA = 1
+    N_BINS  = 40 # Recommended: same settings in ploe_corner.py.
+
+    with open(config_filename, "r", encoding="utf-8") as config_file:
+        config = yaml.safe_load(config_file)
+    config_par = complete_fit_params(config, line_species)
+    config_param_names = list(config_par)
+
+    nparams = len(samples[0])
+    if nparams != len(config_param_names):
+        return 'ERROR'
+
+    dic_percent = {}
+    for j, param_name in enumerate(config_param_names):
+        samp_points = samples[:, j]
+        p16, median, p84 = np.percentile(samp_points, [16, 50, 84])
+        err_lo, err_hi = p16 - median, p84 - median
+        status = None
+
+        # Only g1/g2 use their configured priors for the boundary test.
+        if param_name in ('shared_params-g1', 'shared_params-g2'):
+            pmin = config_par[param_name]['prior']['min']
+            pmax = config_par[param_name]['prior']['max']
+            hist, _ = np.histogram(samp_points, bins=N_BINS, range=(pmin, pmax))
+            peak_height = hist.max()
+            edge_height = max(hist[0], hist[-1])
+
+            # Reject if either unsmoothed edge bin exceeds the N-sigma height.
+            status = 'bad' if edge_height / peak_height > np.exp(-0.5 * N_SIGMA**2) else 'ok'
+            if status == 'bad':
+                print(f'Bad shear detected: {param_name}')
+
+        median, err_lo, err_hi = np.around([median, err_lo, err_hi], decimals=4)
+        dic_percent[param_name] = {
+            'median': median, 'err_lo': err_lo, 'err_hi': err_hi,
+            'status': status,
+        }
+
+    return dic_percent
 
 
 def posterior_to_cat(g_cat, post_dir, pkl_folder, spec1d2dfolder02, config_filepath, ztable, slits_not_finished=None):
@@ -63,6 +105,9 @@ def posterior_to_cat(g_cat, post_dir, pkl_folder, spec1d2dfolder02, config_filep
     
     for slit_num in range(1, 143):
         row = slit_num + 1
+
+        # g1_status / g2_status remain unknown if this slit exits before its
+        # posterior and best-fit parameters both pass the checks below.
         for label in ('g1_status', 'g2_status'):
             set_status(row, label, 'unknown')
         set_status(row, 'fit_status', 'pending')
@@ -137,13 +182,14 @@ def posterior_to_cat(g_cat, post_dir, pkl_folder, spec1d2dfolder02, config_filep
             loglikes1, samples1, mask1, no_plot1 = read_post(post_path1)
             samples1   = run_samples1[1:, 2:].astype(float)
             
-            # Check bad g1/g2, pass posterior txt --> dict
+            # Summarize posteriors and select acceptable g1/g2 measurements.
             alllinespecies = []
             for spec in data_info['spec']:
                 alllinespecies.append(spec['meta']['line_species'])
-            percentile = analyze_percentile(samples1, 
-                                            config_filepath, 
-                                            alllinespecies)
+            
+            # Mark g1/g2 bad when either prior-edge bin is too high relative
+            # to the tallest bin of the unsmoothed posterior.
+            percentile = select_g1g2_post(samples1, config_filepath, alllinespecies)
             
             if not isinstance(percentile, dict): 
                 set_status(row, 'fit_status', 'config_mismatch')
@@ -170,6 +216,8 @@ def posterior_to_cat(g_cat, post_dir, pkl_folder, spec1d2dfolder02, config_filep
                 continue
             for key, vals in percentile.items():
                 percentile[key]['best'] = best_par[key]
+
+            # Store each shear decision only after the best-fit consistency check.
             for par in ('g1', 'g2'):
                 result = percentile.get(f'shared_params-{par}')
                 if result is not None:
@@ -199,48 +247,6 @@ def posterior_to_cat(g_cat, post_dir, pkl_folder, spec1d2dfolder02, config_filep
                   f'Slit {slit_num} recorded. 👍\n')
     
     return g_cat
-
-
-def analyze_percentile(samples, config_filename, 
-                       line_species=['O2','O2','O2','Hg','Hg','Hg']):
-    # load fitting config
-    with open(config_filename, "r", encoding="utf-8") as file1:
-        config = yaml.safe_load(file1)
-    
-    config_par = complete_fit_params(config, line_species)
-    
-    config_param_names = [key for key, _ in config_par.items()]
-    
-    dic_percent = {}
-    nparams = len(samples[0])
-    arr = np.zeros((nparams, 3))
-    
-    if nparams != len(config_param_names):
-        return 'ERROR'
-    for j in range(nparams):
-        if j >= len(config_param_names):
-            return 'ERROR'
-        samp_points = samples[:,j]
-        x123 = np.percentile(samp_points, [16, 50, 84])
-        err_lo, median, err_hi = x123[0]-x123[1], x123[1], x123[2]-x123[1]
-        status = None
-        if config_param_names[j] in ('shared_params-g1', 'shared_params-g2'):
-            is_g_bad = check_g1g2_post(
-                samp_points, 
-                pmin=config_par[config_param_names[j]]['prior']['min'], 
-                pmax=config_par[config_param_names[j]]['prior']['max']
-            )
-            status = 'bad' if is_g_bad else 'ok'
-            if is_g_bad:
-                print(f'Bad shear detected: {config_param_names[j]}')
-        
-        arr[j] = np.around([median, err_lo, err_hi], decimals=4)
-        
-        dic_percent[config_param_names[j]] = {
-            'median': arr[j, 0], 'err_lo': arr[j, 1],
-            'err_hi': arr[j, 2], 'status': status}
-
-    return dic_percent
 
 
 def binospec_fov(ax, ctr_pt,rotatn):
@@ -483,7 +489,7 @@ if __name__ == '__main__':
     Ms_folder        = '../../bagpipes-KL/'
     spec1d2dfolder02 = '../../RSCH3/UAO-S156-23B-A383/psf/231019/1d2dspecfiles_counts/'
     new_filename     = "shear_table_20261120.xlsx"
-    base_dir         = '../scripts/' # f'../../RSCH3/HPC_database/runs_{date_of_run}/'
+    base_dir         = '../scripts/'
     config_filepath  = '../config/binospec_fitting_params.yaml'
     
     # If any, specify slits that were not finished
@@ -494,7 +500,6 @@ if __name__ == '__main__':
     array  = df.to_numpy()
     ztable = array[1:, 0:2] # remove 1st line header, keep 1 remaining
     ltable = array[1:, [0,6,9,12]]
-    # bltable = array[1:, [0,14]]
     
     # Add some columns
     g_cat = np.append(array, 
@@ -505,11 +510,10 @@ if __name__ == '__main__':
                                 ]).T, 
                       axis=1)
     
-    
-    # date_of_run = str(input('Please enter the data of run: '))
-    # date_of_run = '20260601'
-    g_cat = posterior_to_cat(g_cat, base_dir, real_pkl_folder, spec1d2dfolder02, config_filepath, ztable, 
-                             slits_not_finished)
+    g_cat = posterior_to_cat(
+        g_cat, base_dir, real_pkl_folder, spec1d2dfolder02, config_filepath, ztable, 
+        slits_not_finished
+    )
     
     # Save shear catalog
     from openpyxl import load_workbook
@@ -526,6 +530,7 @@ if __name__ == '__main__':
                 value = value.item()
             ws.cell(row=i+1, column=n_old_cols + j + 1, value=value)
     wb.save(new_filename)
+    print('Saved shear catalog at', new_filename)
     
     # print('Finished reading shear catalog. Plotting...')
     
@@ -562,4 +567,5 @@ if __name__ == '__main__':
     #                           maskCenterRA, maskCenterDEC, 
     #                           imgRc*0.01, imgGc*0.01, imgBc*0.004, wcsGc, 
     #                           slits_not_finished)
+    
     print('Done.')
