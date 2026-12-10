@@ -34,8 +34,8 @@ def _as_angstrom_values(value):
 
 
 def _average_neighboring_rows(data, wave, y):
-    """Interpolate three neighboring rows onto row y's grid and average them."""
-    row_indices = np.clip([y - 1, y, y + 1], 0, data.shape[0] - 1)
+    """Interpolate up to three adjacent rows onto row y's grid and average."""
+    row_indices = range(max(0, y - 1), min(data.shape[0], y + 2))
     x_reference = wave[y]
     interpolated_rows = []
 
@@ -69,10 +69,11 @@ def fit_asymmetric_line_profiles(
         sigma_bounds_pix=(1.0, 20.0),
         separation_bounds_pix=(4.0, 12.0), initial_sigma_pix=3.0,
         mask=None, return_background=False):
-    """Fit a line and constant background to each original spatial row.
+    """Fit a line and constant background to each three-row averaged spectrum.
 
-    A three-row average is used for initial parameters only. If
-    ``return_background`` is true, append an array of fitted row backgrounds
+    Each row's fit uses its own wavelength grid and the masked mean of that
+    row and its two neighbors. At the slit edges, only available rows are
+    averaged. If ``return_background`` is true, append the fitted backgrounds
     to the usual (amp, center, left width, right width) result. Wavelengths
     and widths are returned as angstrom quantities. True mask pixels are used.
     """
@@ -111,7 +112,7 @@ def fit_asymmetric_line_profiles(
     sigma_left = np.full((ny, 2), np.nan)
     sigma_right = np.full((ny, 2), np.nan)
     backgrounds = np.full(ny, np.nan)
-    initial_data = np.where(mask, data, np.nan)
+    masked_data = np.where(mask, data, np.nan)
 
     for y in range(ny):
         valid = mask[y] & np.isfinite(data[y]) & np.isfinite(wave[y])
@@ -119,21 +120,21 @@ def fit_asymmetric_line_profiles(
         if np.count_nonzero(valid) <= n_parameters:
             continue
         x = wave[y, valid]
-        flux = data[y, valid]
         order = np.argsort(x)
-        x, flux = x[order], flux[order]
-        averaged = _average_neighboring_rows(initial_data, wave, y)
+        x = x[order]
+
+        # Fit the masked three-row average on the current row's wavelength grid.
+        averaged = _average_neighboring_rows(masked_data, wave, y)
         if averaged is None:
-            initial_flux = flux.copy()
-        else:
-            initial_flux = averaged[valid][order]
-            if not np.all(np.isfinite(initial_flux)):
-                initial_flux = flux.copy()
+            continue
+        fit_flux = averaged[valid][order]
+        if not np.all(np.isfinite(fit_flux)):
+            continue
 
         # The median supplies a starting value, never a fixed subtraction:
         # broad doublet wings can cover more than half of the crop.
-        initial_background = np.median(initial_flux)
-        initial_signal = initial_flux - initial_background
+        initial_background = np.median(fit_flux)
+        initial_signal = fit_flux - initial_background
         wave_min, wave_max = x[0], x[-1]
         center_margin = 2.0 * delta_lambda
         center_low, center_high = wave_min + center_margin, wave_max - center_margin
@@ -145,7 +146,7 @@ def fit_asymmetric_line_profiles(
             p0 = [max(initial_signal[peak], 1e-3),
                   np.clip(x[peak], center_low, center_high), sigma0, sigma0]
             lower = [0.0, center_low, min_sigma, min_sigma]
-            upper = [np.inf, center_high, max_sigma, max_sigma]
+            upper = [2*max(initial_signal[peak], 1e-3), center_high, max_sigma, max_sigma]
         else:
             peak1 = np.argmax(initial_signal)
             remaining = initial_signal.copy()
@@ -163,17 +164,18 @@ def fit_asymmetric_line_profiles(
                   sigma0, sigma0]
             lower = [0.0, center_low, min_sigma, min_sigma,
                      0.0, min_separation, min_sigma, min_sigma]
-            upper = [np.inf, mu1_high, max_sigma, max_sigma,
-                     np.inf, max_separation, max_sigma, max_sigma]
+            upper = [2*max(initial_signal[blue], 1e-3), mu1_high, max_sigma, max_sigma,
+                     2*max(initial_signal[red ], 1e-3), max_separation, max_sigma, max_sigma]
 
         initial_line = np.clip(np.asarray(p0), np.asarray(lower) + 1e-10,
                                np.asarray(upper) - 1e-10)
+
         # Limit background/wing degeneracy in faint rows using the low-flux
         # pixels, while allowing the line-dominated median to be much higher.
-        flux_median = np.median(flux)
-        low_flux = flux[flux <= flux_median]
+        flux_median = np.median(fit_flux)
+        low_flux = fit_flux[fit_flux <= flux_median]
         low_scatter = max(np.std(low_flux), np.finfo(float).eps)
-        background_low = np.quantile(flux, 0.2) - 1.5 * low_scatter
+        background_low = np.quantile(fit_flux, 0.2) - 1.5 * low_scatter
         background_high = flux_median
         if background_high - background_low <= 1e-8:
             continue
@@ -182,15 +184,11 @@ def fit_asymmetric_line_profiles(
                                      background_high - 1e-10)
         initial_parameters = np.r_[initial_line, initial_background]
         bounds = ([*lower, background_low], [*upper, background_high])
-        try:
-            initial_parameters, _ = curve_fit(
-                fit_function, x, initial_flux, p0=initial_parameters,
-                bounds=bounds, maxfev=20000)
-        except (RuntimeError, ValueError, FloatingPointError):
-            pass
+
+        # The averaged spectrum supplies both the initial guess and the fit data.
         try:
             fitted, _ = curve_fit(
-                fit_function, x, flux, p0=initial_parameters,
+                fit_function, x, fit_flux, p0=initial_parameters,
                 bounds=bounds, maxfev=20000)
         except (RuntimeError, ValueError, FloatingPointError):
             continue
@@ -544,79 +542,110 @@ if __name__ == "__main__":
     import joblib
     from pathlib import Path
 
-    slitnum, spec_idx = 109, 3
+    slitnum, spec_idx = 18, 6-1
+    data_info_path = Path(f"../scripts/binospec_pkl_new/pkl/slit_{slitnum:03d}.pkl")
+    diagnostic_folder = Path(f"./")
 
-    data_info_path = Path(f"../scripts/binospec_pkl/pkl/slit_{slitnum}.pkl")
-    with data_info_path.open("rb") as file:
-        data_info = joblib.load(file)
+    try:
+        with data_info_path.open("rb") as file:
+            data_info = joblib.load(file)
+    except FileNotFoundError:
+        print("\033[43mWARNING:\033[0m " + f"PKL file not found at {data_info_path}. Skipped.")
+        import sys; sys.exit(0)
 
-    # Line profile extracted from the noisy spectrum.
-    amp, mean, sigma_left, sigma_right = fit_asymmetric_line_profiles(
-        data_info["spec"][spec_idx]["data"],
-        data_info["spec"][spec_idx]["meta"]["lambda_grid"],
-        line="Ha",
+    spectrum = data_info["spec"][spec_idx]
+
+    # =================================================
+    # Option 1: read LPF from data
+    # line_profile = spectrum["meta"].get("line_profile")
+
+    # Option 2: redo LPF extraction now and overwrite
+    # Erase bad pixels (high flux) behind the mask
+    # spectrum_data = np.where(
+    #     spectrum["mask"], 
+    #     spectrum['data'].copy(), 
+    #     np.nanmedian(spectrum['data'][spectrum["mask"]])                  
+    # )
+    spectrum_data = spectrum['data']
+
+    # Copied from _extract_line_profile() in line_pipeline.py(196)
+    full_rows = spectrum['data'].shape[0]
+    rows, cols = np.where(spectrum['coverage_mask'])
+    row_start = int(rows.min())
+    amp, mean, sigma_left, sigma_right, background = fit_asymmetric_line_profiles(
+        spectrum_data, 
+        spectrum["meta"].get("lambda_grid"), 
+        line=spectrum["meta"].get("line_species"), 
+        mask=spectrum["mask"], 
+        return_background=True
     )
 
+    normalized_amp = amp.copy()
+    for component in range(2):
+        column = normalized_amp[:, component]
+        if np.any(np.isfinite(column)):
+            maximum = np.nanmax(column)
+            if maximum > 0:
+                column /= maximum
+
+    reliable = np.all(np.isfinite(normalized_amp), axis=1)
+    normalized_amp[~reliable] = 0.0
+    rows = slice(row_start, row_start + spectrum['data'].shape[0])
+    profiles = []
+    for component in range(2):
+        amplitude = np.zeros(full_rows)
+        amplitude[rows] = normalized_amp[:, component]
+        reliability = np.zeros(full_rows, dtype=bool)
+        reliability[rows] = reliable
+
+        center = np.full(full_rows, np.nan) * u.Angstrom
+        left_width = np.full(full_rows, np.nan) * u.Angstrom
+        right_width = np.full(full_rows, np.nan) * u.Angstrom
+        center[rows] = mean[:, component]
+        left_width[rows] = sigma_left[:, component]
+        right_width[rows] = sigma_right[:, component]
+
+        profiles.append({
+            'amp': amplitude,
+            'amp_raw': np.pad(amp[:, component],
+                                (row_start, full_rows - rows.stop),
+                                constant_values=0),
+            'mean': center,
+            'std_left': left_width,
+            'std_right': right_width,
+            'reliability': reliability,
+            'bkg': np.pad(background,
+                            (row_start, full_rows - rows.stop),
+                            constant_values=np.nan),
+            'background_fitted': True,
+        })
+    line_profile = tuple(profiles)
+    # =================================================
+    
+    required = ("amp_raw", "mean", "std_left", "std_right", "bkg")
+
+    if (not isinstance(line_profile, (tuple, list))
+            or len(line_profile) != 2
+            or not all(isinstance(component, dict)
+                       and component.get("background_fitted")
+                       and all(key in component for key in required)
+                       for component in line_profile)):
+        raise ValueError(
+            f"Spectrum {spec_idx} has an old or incomplete line_profile in "
+            f"{data_info_path}; regenerate this PKL with data_prep/main.py."
+        )
+
+    lpf = tuple(
+        np.stack([component[key] for component in line_profile], axis=1)
+        for key in required[:4]
+    )
+    print(f"Plotting the stored line profile for spec_idx {spec_idx}...")
     plot_lpf_diagnostics(
-        (amp, mean, sigma_left, sigma_right),
-        data_info["spec"][spec_idx]["data"],
-        data_info["spec"][spec_idx]["mask"],
-        wavelength=data_info["spec"][spec_idx]["meta"]["lambda_grid"],
-        line="Ha",
-        filename=f"../scripts/binospec_pkl/LPF_slit_{slitnum}_{spec_idx}.png",
+        lpf, spectrum["data"], spectrum["mask"],
+        wavelength=spectrum["meta"]["lambda_grid"],
+        line=spectrum["meta"]["line_species"],
+        row_background=line_profile[0]["bkg"],
+        filename=str(
+            diagnostic_folder / f"LPF_slit{slitnum:03d}_line{spec_idx}.png"
+        ),
     )
-
-    # First asymmetric Gaussian component.
-    amp_1 = amp[:, 0].copy()
-    mean_1 = mean[:, 0]
-    sigma_left_1 = sigma_left[:, 0]
-    sigma_right_1 = sigma_right[:, 0]
-
-    # Second asymmetric Gaussian component.
-    amp_2 = amp[:, 1].copy()
-    mean_2 = mean[:, 1]
-    sigma_left_2 = sigma_left[:, 1]
-    sigma_right_2 = sigma_right[:, 1]
-
-    # Normalize the amplitudes.
-    if np.any(np.isfinite(amp_1)):
-        maximum_amp_1 = np.nanmax(amp_1)
-
-        if maximum_amp_1 > 0:
-            amp_1 /= maximum_amp_1
-
-    if np.any(np.isfinite(amp_2)):
-        maximum_amp_2 = np.nanmax(amp_2)
-
-        if maximum_amp_2 > 0:
-            amp_2 /= maximum_amp_2
-
-    # Rows with invalid amplitudes are marked as unreliable.
-    reliability_mask = (
-        np.isfinite(amp_1)
-        & np.isfinite(amp_2)
-    )
-
-    amp_1[~reliability_mask] = 0.0
-    amp_2[~reliability_mask] = 0.0
-
-    line_profile_1 = {
-        "amp": amp_1,
-        "mean": mean_1,
-        "std_left": sigma_left_1,
-        "std_right": sigma_right_1,
-        "reliability": reliability_mask,
-        "bkg": np.zeros_like(amp_1),
-    }
-
-    line_profile_2 = {
-        "amp": amp_2,
-        "mean": mean_2,
-        "std_left": sigma_left_2,
-        "std_right": sigma_right_2,
-        "reliability": reliability_mask,
-        "bkg": np.zeros_like(amp_2),
-    }
-
-    with open(f'../scripts/binospec_pkl/LPF_slit_{slitnum}_{spec_idx}.pkl', "wb") as f:
-        joblib.dump((line_profile_1, line_profile_2), f)
