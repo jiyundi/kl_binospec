@@ -4,6 +4,7 @@ import matplotlib.pyplot as plt
 from astropy.io import fits
 from astropy.cosmology import FlatLambdaCDM
 from pathlib import Path
+from adjustText import adjust_text
 import yaml
 from scipy.integrate import cumulative_trapezoid
 from scipy.stats import gaussian_kde
@@ -53,7 +54,8 @@ def transformed_shear(weights, g1, g2, theta):
     return weights, - (g1 * cos2 + g2 * sin2), (g1 * sin2 - g2 * cos2)
 
 
-def geometric_mean_posterior_quantiles(samples_and_weights, prior_bounds):
+def geometric_mean_posterior_quantiles(samples_and_weights, prior_bounds,
+                                       return_density=False):
     """
     Quantiles of the normalized geometric mean of slit posteriors.
     """
@@ -83,12 +85,97 @@ def geometric_mean_posterior_quantiles(samples_and_weights, prior_bounds):
         raise ValueError('Combined posterior cannot be normalized')
     
     # Read the 16th, 50th, and 84th percentiles
-    return np.interp([0.158655, 0.5, 0.841345], cdf / cdf[-1], grid)
+    quantiles = np.interp([0.158655, 0.5, 0.841345], cdf / cdf[-1], grid)
+    if return_density:
+        return quantiles, grid, density / cdf[-1]
+    return quantiles
+
+
+def plot_binned_posteriors(arr_shears, posterior_by_slit,
+                           xlim=(-0.2*np.sqrt(2), 0.2*np.sqrt(2)), 
+                           binsize=2, # arcmin
+                           output_dir=None):
+    """Plot each slit's weighted 1D KDE and the normalized geometric mean.
+
+    Uses the same calibrated samples and radial bins as the shear profile.
+    The fixed x limits are shared by every bin and both shear components.
+    """
+    if not xlim[0] < xlim[1]:
+        raise ValueError('xlim must be an increasing pair')
+    if output_dir is None:
+        output_dir = Path(__file__).resolve().parent / 'binned_posterior_diagnostics'
+    output_dir = Path(output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    groups = {}
+    for row in arr_shears[1:]:
+        slit_id = int(float(row[0]))
+        r_low = int(float(row[4]) // binsize) * binsize
+        groups.setdefault(r_low, []).append((slit_id, posterior_by_slit[slit_id]))
+
+    plot_grid = np.linspace(*xlim, 1001)
+    paths = []
+    for r_low, slits in sorted(groups.items()):
+        fig, axes = plt.subplots(1, 2, figsize=(6, 4), sharex=True)
+        for ax, kind in zip(axes, ('gt', 'gx')):
+            value_index, bound_index = (1, 3) if kind == 'gt' else (2, 4)
+            samples_and_weights = [(posterior[value_index], posterior[0])
+                                   for _, posterior in slits]
+            bounds = [posterior[bound_index] for _, posterior in slits]
+            quantiles, mean_grid, mean_density = geometric_mean_posterior_quantiles(
+                samples_and_weights, bounds, return_density=True)
+
+            if r_low == 8 and kind == "gt":
+                kdes = [
+                    gaussian_kde(values, weights=weights)
+                    for values, weights in samples_and_weights
+                ]
+                log_pdfs = np.stack([kde.logpdf(mean_grid) for kde in kdes])
+                log_sum = log_pdfs.sum(axis=0)
+                probs = [0.158655, 0.5, 0.841345]
+
+                print(f"All slits: 68% half-width = {(quantiles[2] - quantiles[0]) / 2:.5f}")
+                for i, ((slit_id, _), kde) in enumerate(zip(slits, kdes)):
+                    log_loo = (log_sum - log_pdfs[i]) / (len(slits) - 1)
+                    density_loo = np.exp(log_loo - log_loo.max())
+                    cdf_loo = cumulative_trapezoid(density_loo, mean_grid, initial=0)
+                    q16, q50, q84 = np.interp(probs, cdf_loo / cdf_loo[-1], mean_grid)
+                    print(
+                        f"Drop {slit_id:3d} | median={q50:+.5f} | "
+                        f"68% half-width={(q84 - q16) / 2:.5f} | "
+                        f"KDE bandwidth={np.sqrt(kde.covariance[0, 0]):.5f}"
+                    )
+
+            for slit_id, posterior in slits:
+                weights, values = posterior[0], posterior[value_index]
+                slit_density = gaussian_kde(values, weights=weights)(plot_grid)
+                slit_low, slit_high = posterior[bound_index]
+                slit_density[(plot_grid < slit_low) | (plot_grid > slit_high)] = 0
+                ax.plot(plot_grid, slit_density,
+                        lw=1, alpha=0.65, label=f'Slit {slit_id}')
+            ax.plot(mean_grid, mean_density, color='black', lw=2.5,
+                    label='Geometric mean')
+            ax.axvline(quantiles[1], color='black', ls='--', lw=1)
+            ax.axvspan(quantiles[0], quantiles[2], color='black', alpha=0.08)
+
+            negative_err = quantiles[0] - quantiles[1]
+            positive_err = quantiles[2] - quantiles[1]
+            ax.set(xlim=xlim, xlabel=rf'${kind}$', ylabel='Posterior density',
+                   title=rf'Averaged ${kind}: {quantiles[1]:.3f}_{{{negative_err:.3f}}}^{{{positive_err:.3f}}}$')
+            ax.legend(fontsize=7, ncol=2)
+        fig.suptitle(f'R = {r_low} - {r_low + binsize} arcmin ({len(slits)} slits)')
+        fig.tight_layout()
+        path = output_dir / f'posterior_bin_{r_low:02d}_{r_low + binsize:02d}.png'
+        fig.savefig(path, dpi=200)
+        plt.close(fig)
+        paths.append(path)
+    return paths
 
 
 def shear_plot(arr_shears, cluster_centerRA, cluster_centerDEC, wcs=None, 
                image_size=None, fig_centerRA=None, fig_centerDEC=None, 
-               plot_gt=False, plot_gx=False, savefig=True, posterior_by_slit=None):
+               plot_gt=False, plot_gx=False, savefig=True, posterior_by_slit=None, 
+               figname="shear_plot.jpg"):
     
     assert (plot_gt or plot_gx)
     if posterior_by_slit is None:
@@ -106,14 +193,13 @@ def shear_plot(arr_shears, cluster_centerRA, cluster_centerDEC, wcs=None,
     )
     
     if plot_gt and plot_gx:
-        fig = plt.figure(figsize=(20, 12 if wcs is not None else 8), dpi=300)
-        plt.subplots_adjust(hspace=0.2, wspace=0.2)
+        fig = plt.figure(figsize=(16, 6 if wcs is None else 20), dpi=300) # Each subplot: (width, height)
         gs = fig.add_gridspec(3 if wcs is not None else 2, 2,
                               height_ratios=[2, 1, 1] if wcs is not None else [1, 1],
                               width_ratios=[1, 1])
         
         ax1, ax2, ax3 = _draw_shear_column(fig, gs, col=0, kind='gt', **common_kwargs)
-        
+
         plot_together = True
         if plot_together:
             common_kwargs['share_axs'] = (ax1, ax2, ax3)
@@ -121,14 +207,13 @@ def shear_plot(arr_shears, cluster_centerRA, cluster_centerDEC, wcs=None,
         _draw_shear_column(fig, gs, col=1, kind='gx', **common_kwargs)
         
         if savefig:
-            fig.savefig(Path(__file__).resolve().parent / "gt_gx_distribution.jpg",
+            fig.savefig(Path(__file__).resolve().parent / figname,
                         dpi=300, bbox_inches='tight')
         
         return fig
     
     elif plot_gt:
-        fig = plt.figure(figsize=(8, 16 if wcs is not None else 10), dpi=300)
-        plt.subplots_adjust(hspace=0.2, wspace=0) # h=height
+        fig = plt.figure(figsize=(6, 6 if wcs is None else 12), dpi=300)
         gs = fig.add_gridspec(3 if wcs is not None else 2, 1,
                               height_ratios=[3,1,1] if wcs is not None else [1,1],
                               width_ratios=[1])
@@ -142,8 +227,7 @@ def shear_plot(arr_shears, cluster_centerRA, cluster_centerDEC, wcs=None,
         return fig
     
     else: # plot_gx only
-        fig = plt.figure(figsize=(8, 15 if wcs is not None else 10), dpi=300)
-        plt.subplots_adjust(hspace=0.2, wspace=0) # h=height
+        fig = plt.figure(figsize=(6, 6 if wcs is None else 12), dpi=150)
         gs = fig.add_gridspec(3 if wcs is not None else 2, 1,
                               height_ratios=[3,1,1] if wcs is not None else [1,1],
                               width_ratios=[1])
@@ -166,12 +250,10 @@ def _draw_shear_column(fig, gs, col, kind,
     
     if kind == 'gt':
         main_color  = 'firebrick' # 'darkcyan'
-        ylabel_full = r'$g_+$'
-        # ylabel_bin  = r'Binned $g_+$'
+        ylabel_full = r'$g+$'
     else: # kind == 'gx'
         main_color  = 'mediumblue' # 'royalblue'
-        ylabel_full = r'$g_\times$'
-        # ylabel_bin  = r'Binned $g_\times$'
+        ylabel_full = r'$g\times$'
     
     if share_axs is not None:
         ax1, ax2, ax3 = share_axs
@@ -185,10 +267,14 @@ def _draw_shear_column(fig, gs, col, kind,
         offset = 1 if wcs is not None else 0
         ax2 = fig.add_subplot(gs[offset, col])
         ax3 = fig.add_subplot(gs[offset + 1, col])
+        fig.subplots_adjust(hspace=0)
+        ax2.tick_params(labelbottom=False)
+        ax3.tick_params(labelbottom=True)
     
-    # ax2_ymin, ax2_ymax = ax2.get_ylim()
-    ax2_ymin, ax2_ymax = -0.30, 0.43
-    ax2_xmin, ax2_xmax =     0, 16.5
+    ax2_xmin, ax2_xmax = 0, 16
+    ax3_xmin, ax3_xmax = ax2_xmin, ax2_xmax
+    ax2_ymin, ax2_ymax = -0.25, 0.39
+    ax3_ymin, ax3_ymax = -0.19, 0.25
     
     # Umetsu+14 CLASH (A383) WL profile - degitized
     U14_N_bkg_total = 7602 # (A383)
@@ -220,21 +306,21 @@ def _draw_shear_column(fig, gs, col, kind,
                                   0.044, 0.017, -0.010, 0.015, 0.022])
         ax2.fill_between(x=U14_Rs, 
                          y1=U14_gts_CL_hi, y2=U14_gts_CL_lo, 
-                         color='mistyrose', alpha=0.75, zorder=0.1)
+                         color='gray', alpha=0.25, zorder=0.1)
         ax3.fill_between(x=U14_Rs, 
                          y1=U14_gts_CL_hi, y2=U14_gts_CL_lo, 
-                         color='mistyrose', alpha=0.75, zorder=0.1)
+                         color='gray', alpha=0.25, zorder=0.1)
         ax2.errorbar(U14_Rs, U14_gts, 
                      yerr=[U14_gts_hi - U14_gts, 
                            U14_gts    - U14_gts_lo ], 
                      xerr=[U14_Rs        - lin_edges[:-1],
                            lin_edges[1:] - U14_Rs         ],
                      fmt='', capsize=3, capthick=1, elinewidth=1, 
-                     ecolor=(0.5, 3/8, 3/8), marker='s', markersize=3, 
-                     markerfacecolor=(0.5, 3/8, 3/8), 
-                     markeredgecolor=(0.5, 3/8, 3/8), 
-                     color=(0.5, 3/8, 3/8), lw=1, linestyle=':', 
-                     label=r'$g_+$: Umetsu+14 (A383, $\langle \beta \rangle =$'+f'{U14_BETA_AVG}'+')', 
+                     ecolor='black', marker='s', markersize=3,  
+                     markerfacecolor='black', 
+                     markeredgecolor='black', 
+                     color='black', lw=1, linestyle=':', 
+                     label=r'Umetsu+14: $g+$', 
                      zorder=1.5)
         ax3.errorbar(U14_Rs, U14_gts, 
                      yerr=[U14_gts_hi - U14_gts, 
@@ -242,16 +328,18 @@ def _draw_shear_column(fig, gs, col, kind,
                      xerr=[U14_Rs        - lin_edges[:-1],
                            lin_edges[1:] - U14_Rs         ],
                      fmt='', capsize=3, capthick=1, elinewidth=1, 
-                     ecolor=(0.5, 3/8, 3/8), marker='s', markersize=3,  
-                     markerfacecolor=(0.5, 3/8, 3/8), 
-                     markeredgecolor=(0.5, 3/8, 3/8), 
-                     color=(0.5, 3/8, 3/8), lw=1, linestyle=':', 
-                     label=r'$g_+$: Umetsu+14 (A383, $\langle \beta \rangle =$'+f'{U14_BETA_AVG}'+')', 
+                     ecolor='black', marker='s', markersize=3,  
+                     markerfacecolor='black', 
+                     markeredgecolor='black', 
+                     color='black', lw=1, linestyle=':', 
+                     label=r'Umetsu+14: $g+$', 
                      zorder=1.5)
+        
+        # Numbers of WL galaxies in each bin
         for U14_R, U14_gt_lo, U14_N_bkg in \
             zip(U14_Rs, U14_gts_lo, U14_N_bkg_each_bin):
             ax3.text(U14_R, U14_gt_lo-0.01, f'({int(round(U14_N_bkg, 0))})', 
-                     color=(0.5, 3/8, 3/8), fontsize=6, va='top', ha='center',
+                     color='black', fontsize=8, va='top', ha='center',
                      bbox=dict(
                         facecolor="white",  # Background color
                         edgecolor="none",       # Border color
@@ -303,6 +391,7 @@ def _draw_shear_column(fig, gs, col, kind,
     slit_posteriors = []
 
     # Transform for each slit
+    adjust_texts = []
     for i in range(1, len(arr_shears)):
         slitID, z, RA, DEC, R, theta_rad, \
             g1, g1_err, g2, g2_err, \
@@ -362,10 +451,15 @@ def _draw_shear_column(fig, gs, col, kind,
         
         # add texts
         y_val = gt if kind == 'gt' else gx
-        
-        ax2.text(R+1/8, y_val, int(slitID), 
-                 color='black', fontsize=8, va='center', zorder=5)
-    
+
+        # Mark each errorbar with slit numbers
+        adjust_texts.append(
+            ax2.text(
+                R+0.1, y_val, int(slitID), 
+                color='black', fontsize=8, va='center', zorder=5
+            )
+        )
+
     print(f'[INFO] Shears {kind} have been rescaled by factors of: \n'+
           f'{[round(fac, 2) for fac in facs]} \nfor Slits \n'+
           f'{[int(s) for s in arr_shears[1:, 0].astype(float)]}')
@@ -385,27 +479,7 @@ def _draw_shear_column(fig, gs, col, kind,
     ax2.scatter(Rs, y_vals_all, 
                 marker=marker, s=16, 
                 facecolors='white', edgecolors=main_color, zorder=2, 
-                label=ylabel_full+r': Binospec (A383, $\beta =$'+f'{U14_BETA_AVG}'+')')
-    
-    # Error information
-    if share_axs is not None:
-        ax2.text(0.01, 0.01, 
-                 r'Arithmetic error $\sigma_{\langle g_+ \rangle}$ = '+f'{np.mean(np.array(gt_errs)):.3f}\n'+
-                 r'Arithmetic $\langle g_\times \rangle$ = '+f'{np.mean(np.array(gxs)):.3f}'+
-                 r' $\pm$ '+f'{np.mean(np.array(gx_errs)):.3f}',
-                 fontsize=7, color='black', ha='left', va='bottom', 
-                 transform=ax2.transAxes)
-    elif kind == 'gt':
-        ax2.text(0.01, 0.01, 
-                 f'Arithmetic error = {np.mean(np.array(gt_errs)):.3f}', 
-                 fontsize=7, color=main_color, ha='left', va='bottom', 
-                 transform=ax2.transAxes)
-    elif kind == 'gx':
-        ax2.text(0.01, 0.01, 
-                 f'Arithmetic offset = {np.mean(np.array(gxs)):.3f}   \n'+
-                 f'Arithmetic error = { np.mean(np.array(gx_errs)):.3f}', 
-                 fontsize=7, color=main_color, ha='left', va='bottom', 
-                 transform=ax2.transAxes)
+                label='Binospec: '+ylabel_full)
     
     # initial binned dict
     binsize = 2
@@ -415,9 +489,9 @@ def _draw_shear_column(fig, gs, col, kind,
         groups[f'{r_low}'] = []
     
     # count gt/gx in bins
-    for i, (r, gt, gt_err, gx, gx_err) in enumerate(zip(Rs, gts, gt_errs, gxs, gx_errs)):
+    for i, (r, gt, gt_err, gx, gx_err, fac) in enumerate(zip(Rs, gts, gt_errs, gxs, gx_errs, facs)):
         r_low = int(r // binsize) * binsize
-        groups[f'{r_low}'].append((gt, gt_err, gx, gx_err, slit_posteriors[i]))
+        groups[f'{r_low}'].append((gt, gt_err, gx, gx_err, slit_posteriors[i], fac))
     
     # calculate binned average
     binned_R_lows, binned_Nslits, binned_yvals, binned_yerrs = [], [], [], []
@@ -432,11 +506,20 @@ def _draw_shear_column(fig, gs, col, kind,
         gxs    = np.array([v[2] for v in vals_and_errs])
         gxerrs = np.array([v[3] for v in vals_and_errs])
         gt_q = geometric_mean_posterior_quantiles(
-            [(v[4][1], v[4][0]) for v in vals_and_errs],
-            [v[4][3] for v in vals_and_errs])
+            samples_and_weights=[
+                (v[4][1], # slit_posteriors[1] = gt samples
+                 v[4][0]) # slit_posteriors[0] = gt weights
+                 for v in vals_and_errs
+            ],weights, gt_samples, gx_samples, gt_bounds, gx_bounds
+            prior_bounds=[
+                v[4][3] # slit_posteriors[3] = gt prior bounds
+                for v in vals_and_errs
+            ]
+        )
         gx_q = geometric_mean_posterior_quantiles(
             [(v[4][2], v[4][0]) for v in vals_and_errs],
-            [v[4][4] for v in vals_and_errs])
+            [v[4][4] for v in vals_and_errs]
+        )
         gt_avg, gx_avg = gt_q[1], gx_q[1]
         gterr_avg = 0.5 * (gt_q[2] - gt_q[0])
         gxerr_avg = 0.5 * (gx_q[2] - gx_q[0])
@@ -476,60 +559,84 @@ def _draw_shear_column(fig, gs, col, kind,
                 np.array(binned_yvals), 
                 marker=marker, s=16, 
                 facecolors='white', edgecolors=main_color, zorder=2, 
-                label=ylabel_full+r': Binospec (A383, $\rightarrow \beta =$'+f'{U14_BETA_AVG}'+f'), bin size = {binsize}\'')
-    
+                label='Binospec: '+ylabel_full)
+
+    # Mark N_KL, #_of_sigmas in each bin
     for i in range(len(binned_R_lows)):
         if share_axs is None:
-            ax3.text(binned_R_lows[i]+binsize/2, binned_yvals[i]+0.1, 
-                     '('+r'$N_\mathrm{KL}$'+f' = {binned_Nslits[i]})',
-                     fontsize=8, color='black', ha='center', va='bottom', 
-                     zorder=4)
+            ax3.text(
+                binned_R_lows[i] + binsize/2, 
+                ax3_ymax - 0.01, 
+                r'$N_\mathrm{KL}$'+f' = {binned_Nslits[i]}',
+                color='black', ha='center', va='top', 
+                bbox=dict(
+                    facecolor="white",  # Background color
+                    edgecolor="none",       # Border color
+                    alpha=0.9,              # Transparency (0 to 1)
+                    boxstyle="round,pad=0.0" # Rounded corners with padding
+                ), 
+                zorder=4
+            )
         else:
-            ax3.text(binned_R_lows[i]+binsize/2, 
-                     np.max([binned_gts[i], binned_gxs[i]])+0.1, 
-                     '('+r'$N_\mathrm{KL}$'+f' = {binned_Nslits[i]})\n'+
-                     f'{binned_gts[i] / binned_gterrs[i]:.1f}'+r'$\sigma$',
-                     fontsize=8, color='firebrick', ha='center', va='bottom', 
-                     zorder=4)
-            ax3.text(binned_R_lows[i]+binsize/2, 
-                     np.max([binned_gts[i], binned_gxs[i]])+0.1, 
-                     f'{binned_gxs[i] / binned_gxerrs[i]:.1f}'+r'$\sigma$',
-                     fontsize=8, color='mediumblue', ha='center', va='top', 
-                     zorder=4)
+            bin_mid = binned_R_lows[i] + binsize / 2
+            U14_gt_at_bin_mid = np.interp(bin_mid, U14_Rs, U14_gts)
+            ax3.text(
+                bin_mid,
+                ax3_ymax - 0.01, 
+                r'$N_\mathrm{KL}$'+f' = {binned_Nslits[i]}',
+                color='black', ha='center', va='top', 
+                zorder=4
+            )
+            gt_low = binned_gts[i] - binned_rows[i]['gt_err_minus']
+            gt_high = binned_gts[i] + binned_rows[i]['gt_err_plus']
+            gx_low = binned_gxs[i] - binned_rows[i]['gx_err_minus']
+            gx_high = binned_gxs[i] + binned_rows[i]['gx_err_plus']
+            if binned_gts[i] >= binned_gxs[i]:
+                label_y = max(gt_high, gx_high, U14_gt_at_bin_mid) + 0.01
+                red_offset, label_va = 2, 'bottom'
+            else:
+                label_y = min(gt_low, gx_low, U14_gt_at_bin_mid) - 0.01
+                red_offset, label_va = -2, 'top'
+            ax3.annotate(
+                f'{(binned_gts[i] - U14_gt_at_bin_mid) / binned_gterrs[i]:.1f}'+r'$\sigma$',
+                (bin_mid, label_y), xytext=(0, red_offset), textcoords='offset points',
+                color='firebrick', ha='center', va=label_va, zorder=4, 
+                bbox=dict(
+                    facecolor="white",  # Background color
+                    edgecolor="none",       # Border color
+                    alpha=0.9,              # Transparency (0 to 1)
+                    boxstyle="round,pad=0.0" # Rounded corners with padding
+                )
+            )
+
+            # Place the cross-shear label next to its own error bar.
+            gx_label_above = binned_gxs[i] >= binned_gts[i]
+            if not gx_label_above and gx_low - 0.03 < ax3_ymin:
+                gx_label_above = True
+            gx_label_y = gx_high + 0.01 if gx_label_above else gx_low - 0.01
+            ax3.annotate(
+                f'{binned_gxs[i] / binned_gxerrs[i]:.1f}'+r'$\sigma$',
+                (bin_mid, gx_label_y), xytext=(0, 2 if gx_label_above else -2),
+                textcoords='offset points', 
+                color='mediumblue',
+                ha='center', va='bottom' if gx_label_above else 'top', zorder=4, 
+                bbox=dict(
+                    facecolor="white",  # Background color
+                    edgecolor="none",       # Border color
+                    alpha=0.9,              # Transparency (0 to 1)
+                    boxstyle="round,pad=0.0" # Rounded corners with padding
+                )
+            )
     
-    # Binned regions (e.g. 0--2, 2--4, 4--6, ...)
+    # Background color of bins (e.g. 0--2, 2--4, 4--6, ...)
     R_low_max = np.max([binned_R_lows[i] for i in range(len(binned_R_lows))])
     for r_low in np.arange(0, R_low_max+2*binsize, 2*binsize):
         ax2.fill_between([r_low, r_low + binsize], 
                          ax2_ymin, ax2_ymax, 
-                         color='gray', alpha=0.04)
+                         color='gray', alpha=0.02)
         ax3.fill_between([r_low, r_low + binsize], 
-                         ax2_ymin, ax2_ymax, 
-                         color='gray', alpha=0.04)
-    
-    # Error information (binned)
-    if share_axs is not None:
-        weighted_binned = np.average(np.array(binned_gxs), weights=np.array(binned_gxerrs)**(-2))
-        weighted_binned_err = (np.sum(np.array(binned_gxerrs)**(-2)))**(-0.5)
-        ax3.text(0.01, 0.01, 
-                 r'Arithmetic error $\sigma_{\langle g_+ \rangle}$ = '+f'{np.mean(np.array(binned_gterrs)):.3f} (binned)\n'+
-                 r'Arithmetic $\langle g_\times \rangle$ = '+f'{np.mean(np.array(binned_gxs)):.3f}'+
-                 r' $\pm$ '+f'{np.mean(np.array(binned_gxerrs)):.3f} (binned)\n'+
-                 r'Weighted $\langle g_\times \rangle$ = '+f'{weighted_binned:.3f}'+
-                 r' $\pm$ '+f'{weighted_binned_err:.3f} (binned)',
-                 fontsize=7, color='black', ha='left', va='bottom', 
-                 transform=ax3.transAxes)
-    elif kind == 'gt':
-        ax3.text(0.01, 0.01, 
-                 f'Arithmetic error = {np.mean(np.array(binned_yerrs)):.3f} (binned)', 
-                 fontsize=7, color=main_color, ha='left', va='bottom', 
-                 transform=ax3.transAxes)
-    elif kind == 'gx':
-        ax3.text(0.01, 0.01, 
-                 f'Arithmetic offset = {np.mean(np.array(binned_yvals)):.3f} (binned)\n'+
-                 f'Arithmetic error = { np.mean(np.array(binned_yerrs)):.3f} (binned)', 
-                 fontsize=7, color=main_color, ha='left', va='bottom', 
-                 transform=ax3.transAxes)
+                         ax3_ymin, ax3_ymax, 
+                         color='gray', alpha=0.02)
     
     # R_500, R_200(=R_500/0.65)
     R_500 = 944 # kpc, Vikhlinin et al. (2006) arXiv:astro-ph/0507092, Table 4
@@ -538,13 +645,15 @@ def _draw_shear_column(fig, gs, col, kind,
     r_200 = r_500 / 0.65
     if ax1 is not None:
         draw_r500_r200(plt, ax1, r_500, r_200, color='limegreen')
-    for ax in (ax2, ax3):
-        ax.text(r_500/60+1/8, ax2_ymin+1/50, r'$r_{500,\mathrm{ A383}}$', color='limegreen', fontsize=12, zorder=5)
-        ax.text(r_200/60+1/8, ax2_ymin+1/50, r'$r_{200,\mathrm{ A383}}$', color='limegreen', fontsize=12, zorder=5)
-        ax.vlines(r_500/60, ymin=ax2_ymin, ymax=ax2_ymax, ls='--', color='limegreen',
-                  zorder=0.3)
-        ax.vlines(r_200/60, ymin=ax2_ymin, ymax=ax2_ymax, ls=':',  color='limegreen',
-                  zorder=0.3)
+    
+    ax2.text(r_500/60+1/8, ax2_ymin+1/50, r'$r_{500,\mathrm{ A383}}$', color='limegreen', fontsize=12, zorder=5)
+    ax2.text(r_200/60+1/8, ax2_ymin+1/50, r'$r_{200,\mathrm{ A383}}$', color='limegreen', fontsize=12, zorder=5)
+    ax3.text(r_500/60+1/8, ax3_ymin+1/50, r'$r_{500,\mathrm{ A383}}$', color='limegreen', fontsize=12, zorder=5)
+    ax3.text(r_200/60+1/8, ax3_ymin+1/50, r'$r_{200,\mathrm{ A383}}$', color='limegreen', fontsize=12, zorder=5)
+    ax2.vlines(r_500/60, ymin=ax2_ymin, ymax=ax2_ymax, ls='--', color='limegreen', zorder=0.3)
+    ax2.vlines(r_200/60, ymin=ax2_ymin, ymax=ax2_ymax, ls=':',  color='limegreen', zorder=0.3)
+    ax3.vlines(r_500/60, ymin=ax3_ymin, ymax=ax3_ymax, ls='--', color='limegreen', zorder=0.3)
+    ax3.vlines(r_200/60, ymin=ax3_ymin, ymax=ax3_ymax, ls=':',  color='limegreen', zorder=0.3)
     
     if ax1 is not None and image_size is not None: # image_size must in pixels
         assert (fig_centerRA is not None) & (fig_centerDEC is not None)
@@ -563,22 +672,32 @@ def _draw_shear_column(fig, gs, col, kind,
     ax2.set_ylim(ax2_ymin, ax2_ymax)
     if kind == 'gx':
         ax2.axhline(y=0, linestyle='-', lw=1, color='gray', zorder=0)
-    ax2.set_xlabel(r'$R$'+' (arcmin)', fontsize=15)
-    ax2.set_ylabel(r'Reduced shear at $\beta =$'+f'{U14_BETA_AVG}', fontsize=15)
+    ax2.set_ylabel(r'Shear at $\beta =$'+f'{U14_BETA_AVG}')
     ax2.minorticks_on()
-    ax2.legend(prop={'size': 7})
+    ax2.legend(loc="upper right", prop={'size': 10})
     ax2.grid(linestyle='-', axis='y', color='gray', alpha=0.25, zorder=0)
     
-    ax3.set_xlim(ax2_xmin, ax2_xmax)
-    ax3.set_ylim(ax2_ymin, ax2_ymax)
+    ax3.set_xlim(ax3_xmin, ax3_xmax)
+    ax3.set_ylim(ax3_ymin, ax3_ymax)
     if kind == 'gx':
         ax3.axhline(y=0, linestyle='-', lw=1, color='gray', zorder=0)
-    ax3.set_xlabel(r'$R$'+' (arcmin)', fontsize=15)
-    ax3.set_ylabel(r'Binned reduced shear at $\beta =$'+f'{U14_BETA_AVG}', fontsize=15)
+    ax3.set_xlabel(r'Cluster-centric $R$'+' (arcmin)')
+    ax3.set_ylabel(r'Binned shear at $\beta =$'+f'{U14_BETA_AVG}')
     ax3.minorticks_on()
-    ax3.legend(prop={'size': 6})
     ax3.grid(linestyle='-', axis='y', color='gray', alpha=0.25, zorder=0)
-    
+
+    from matplotlib.ticker import MultipleLocator
+    ax2.yaxis.set_major_locator(MultipleLocator(0.1))
+    ax3.yaxis.set_major_locator(MultipleLocator(0.1))
+
+    # The slit labels belong to ax2; adjust them after its limits are fixed.
+    adjust_text(
+        adjust_texts,
+        ax=ax2,
+        expand_points=(1.2, 1.2),
+        expand_text=(1.2, 1.2),
+        arrowprops=dict(arrowstyle='-', lw=0.5, shrinkA=5, shrinkB=5),
+    )
     return ax1, ax2, ax3
  
  
@@ -660,6 +779,9 @@ def scale_calc(z, H0, Omega_M):
 
 if __name__ == '__main__':
     U14_BETA_AVG = 0.79
+    cluster_centerRA  =  ( ( 2)+(48)/60+( 3.3)/3600 )*15
+    cluster_centerDEC = -( ( 3)+(31)/60+(46.4)/3600 )
+
     config_path = Path(__file__).resolve().parent.parent / 'config' / 'binospec_fitting_params.yaml'
     with open(config_path, encoding='utf-8') as config_file:
         shared_priors = yaml.safe_load(config_file)['shared_params']
@@ -671,13 +793,10 @@ if __name__ == '__main__':
         for g2 in (g2_prior['min'], g2_prior['max'])
     ])
 
-    # slits_to_delete = [ 57, 135,  42,  58, 141,  49,  79]
     shear_table_filename = Path(__file__).resolve().parent / 'shear_table_20261120.xlsx'
     spec1d2dfolder02 = '../../RSCH3/UAO-S156-23B-A383/psf/231019/1d2dspecfiles/'
+    figname = "shear_profile_1sigma_threshold.jpg"
     
-    # img_dir  = '../../RSCH3/HSC_img_A383/'
-    # sci_fn_G = 'hlsp_clash_subaru_suprimecam_a383_ip_2005-v20110422_drz.fits'
-
     # Read shear catalog
     df     = pd.read_excel(shear_table_filename, header=None, engine='openpyxl')
     array  = df.to_numpy()
@@ -703,9 +822,6 @@ if __name__ == '__main__':
     
     g_cat_good_g1g2 = array[np.r_[True, True,  mask_good_g1g2]]
     
-    cluster_centerRA  =  ( ( 2)+(48)/60+( 3.3)/3600 )*15
-    cluster_centerDEC = -( ( 3)+(31)/60+(46.4)/3600 )
-
     # Create a table to store:
     columns  = ['slitID', 'z', 'RA', 'DEC', 'radius', 'theta_rad', 
                 'g1_median', 'g1_err', 'g2_median', 'g2_err', 
@@ -818,8 +934,10 @@ if __name__ == '__main__':
     sorted_arr = sort_arr_by_col(arr_shears, col_idx=3)
     
     # Read WCS
-    scale = 0.2 # arcsec/pix: 0.2 for image
-    image_size = 25 # arcmin
+    # scale = 0.2 # arcsec/pix: 0.2 for image
+    # image_size = 25 # arcmin
+    # img_dir  = '../../RSCH3/HSC_img_A383/'
+    # sci_fn_G = 'hlsp_clash_subaru_suprimecam_a383_ip_2005-v20110422_drz.fits'
     # img_data_G = read_subaru_img_wcs(img_dir+sci_fn_G, None)
     # imgG, wcsG = img_data_G['science_data'], img_data_G['science_wcs' ]
     
@@ -828,6 +946,15 @@ if __name__ == '__main__':
     #     img_width=image_size*60/scale, img_height=image_size*60/scale, 
     #     outputWCS=True)
     wcsGc = None
-    
+
+    print('Plotting...')
+
+    # arr_shears, posterior_by_slit = None, 0
     shear_plot(arr_shears, cluster_centerRA, cluster_centerDEC, wcsGc,
-               plot_gt=True, plot_gx=True, posterior_by_slit=posterior_by_slit)
+               plot_gt=True, plot_gx=True, posterior_by_slit=posterior_by_slit, 
+               figname=figname)
+
+    print('Plotting diagnositics for binned posteriors...')
+    plot_binned_posteriors(arr_shears, posterior_by_slit)
+
+    print('Done')

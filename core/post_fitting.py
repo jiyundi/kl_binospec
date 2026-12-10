@@ -68,8 +68,12 @@ class _PanelPlotter:
       • white dotted grid
     """
 
-    _STROKE = [
-        path_effects.Stroke(linewidth=5, foreground='black'),
+    _FIT_PARAMS_STROKE = [
+        path_effects.Stroke(linewidth=2, foreground='black'),
+        path_effects.Normal(),
+    ]
+    _RESIDUAL_CHI2_STROKE = [
+        path_effects.Stroke(linewidth=2, foreground='white'),
         path_effects.Normal(),
     ]
 
@@ -91,12 +95,13 @@ class _PanelPlotter:
             cmap_res:  str = 'coolwarm',
             origin:    str = 'lower',
             aspect:    str = 'equal',
+            vmin: float | None = None,
+            vmax: float | None = None,
     ) -> None:
-        noise = (np.nanstd(obs[mask]) if mask is not None
-                 else np.nanstd(obs))
-        vmin = np.nanmin(obs[mask] if mask is not None else 0)
-        vmax = 5 * noise
-        vmax = np.nanmax(obs[mask] if mask is not None else 1)
+        if vmin is None:
+            vmin = np.nanmin(obs[mask] if mask is not None else 0)
+        if vmax is None:
+            vmax = np.nanmax(obs[mask] if mask is not None else 1)
 
         obs_show = np.where(mask, obs, np.nan) if mask is not None else obs
         res_show = np.where(mask, obs - fit, np.nan) if mask is not None else obs - fit
@@ -115,17 +120,12 @@ class _PanelPlotter:
     def _annotate_chi2(self, chi2: float, dof: float) -> None:
         txt = self.ax_res.text(
             1, 1,
-            r'$\chi^2_\nu=$' + f'{chi2 / dof:.1f}',
-            c='yellow', fontsize=30, weight='bold',
+            rf'$\chi^2 = ${chi2:.0f}' + '\n' +
+            rf'$\chi^2_\nu = ${chi2 / dof:.1f}',
+            c='black', fontsize=20, # weight='bold',
             ha='right', va='top', transform=self.ax_res.transAxes,
         )
-        txt.set_path_effects(self._STROKE)
-        self.ax_res.text(
-            0.98, 0.8,
-            r'$\chi^2$' + f' = {chi2:.0f}\ndof = {dof:.0f}',
-            fontsize=18, color='black', ha='right', va='top',
-            transform=self.ax_res.transAxes,
-        )
+        txt.set_path_effects(self._RESIDUAL_CHI2_STROKE)
 
     def _set_grid(self) -> None:
         for ax in (self.ax_obs, self.ax_fit, self.ax_res):
@@ -215,7 +215,7 @@ def plot_obs_fit_res(
         fitting_par: dict,
         slit_name: str,
         save_path: str | None = None,
-        other_path_filename: str | None = None,
+        other_path_filename: str | None = None
 ) -> None:
     """
     Produce the full obs / fit / residual diagnostic figure.
@@ -324,16 +324,17 @@ def plot_obs_fit_res(
             )
 
     # (1.4) Shared-params text on fit panel
-    fsize = 12
+    fsize = 13
     N_shared_pars = len([p for p in fitting_par if 'shared_params' in p])
     if N_shared_pars > 10:
-        fsize = 120/N_shared_pars
-    ax_img_fit.text(
-        1, 1,
+        fsize = 130/N_shared_pars
+    img_params_text = ax_img_fit.text(
+        0.99, 0.99,
         annotator.shared_params_text(fitting_par, best_fit_dict),
         fontsize=fsize, color='white', ha='right', va='top',
         transform=ax_img_fit.transAxes,
     )
+    img_params_text.set_path_effects(_PanelPlotter._FIT_PARAMS_STROKE)
 
     # (1.5) SNR info on obs panel
     # image_snr = np.sum(image_obs[image_msk]) / np.sqrt(np.sum(image_obs[image_msk] + image_var[image_msk]))
@@ -362,6 +363,16 @@ def plot_obs_fit_res(
     ax_img_obs.set_title(f'#{slit_name} Observation', fontsize=18)
     ax_img_fit.set_title('Best fit model',             fontsize=18)
     ax_img_res.set_title('Residual (= obs - model)',   fontsize=18)
+
+    # (1.8) Specify shared colour limits (vmin, vmax) for all spectra
+    spec_vmin, spec_vmax = 0, 1
+    for i in range(nspec):
+        obs  = inference.data_spec[i]
+        mask = inference.mask_spec[i]
+        spec_vmin = max(spec_vmin, np.nanmin(obs[mask]))
+        spec_vmax = max(spec_vmax, np.nanmax(obs[mask]))
+    spec_vmin = spec_vmin if spec_vmin != 0 else None
+    spec_vmax = spec_vmax if spec_vmax != 1 else None
 
     # ── (2) spectra ────────────────────────────────────────────────────
     for i in range(nspec):
@@ -440,6 +451,7 @@ def plot_obs_fit_res(
                 cmap_data='viridis', cmap_res='coolwarm',
                 origin='lower', # spectra: wavelength increases left→right
                 aspect='auto',
+                vmin=spec_vmin, vmax=spec_vmax,
             )
 
         else:
@@ -534,14 +546,16 @@ def plot_obs_fit_res(
             spec_panel._annotate_chi2(spec_chi2, spec_dof)
 
         # (2.7) Line params text on fit panel
-        ax_spe_fit.text(
+        spec_params_text = ax_spe_fit.text(
             1, 1,
             annotator.line_params_text(fitting_par, best_fit_dict, line, set_num),
-            fontsize=12, 
+            fontsize=14, 
             color='white' if model_type == 'spec' else 'steelblue', 
             ha='right', va='top',
             transform=ax_spe_fit.transAxes,
         )
+        if model_type == 'spec':
+            spec_params_text.set_path_effects(_PanelPlotter._FIT_PARAMS_STROKE)
 
         # (2.8) SNR info on obs panel
         # bg = np.nanmedian(spec_obs[spec_msk])       # = -2.9597

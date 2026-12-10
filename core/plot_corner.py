@@ -2,6 +2,7 @@ from pathlib import Path
 import yaml
 import numpy as np
 import astropy.units as u
+from numbers import Real
 
 import getdist.plots
 
@@ -112,6 +113,55 @@ def complete_post_and_par(tbd_samples, tbd_names, good_names):
     return out
 
 
+def get_prior_ranges(par_names, fitting_params):
+    """Return the numeric hard prior bounds understood by GetDist."""
+    ranges = {}
+    for name in par_names:
+        group, param = name.split('-', 1)
+        config_group = fitting_params.get(group, fitting_params.get('line_params', {}))
+        config = config_group.get(param, {})
+        prior = config.get('prior', {})
+        lower, upper = prior.get('min'), prior.get('max')
+        lower = float(lower) if isinstance(lower, Real) else None
+        upper = float(upper) if isinstance(upper, Real) else None
+        if lower is not None or upper is not None:
+            ranges[name] = [lower, upper]
+    return ranges
+
+
+def plot_raw_1d_histograms(plotter, sample_sets, par_names, prior_ranges, bins=40):
+    """Replace diagonal KDE curves with weighted, unsmoothed histograms."""
+    for i, name in enumerate(par_names):
+        ax = plotter.subplots[i, i]
+        # Keep GetDist's posterior-focused view; only clip limits that extend
+        # past a hard prior boundary. Never expand the view to the full prior.
+        xmin, xmax = ax.get_xlim()
+        lower, upper = prior_ranges.get(name, (None, None))
+        if lower is not None:
+            xmin = max(xmin, lower)
+        if upper is not None:
+            xmax = min(xmax, upper)
+        edges = np.linspace(xmin, xmax, bins + 1)
+
+        # GetDist draws one KDE line per posterior before any true-value markers.
+        colors = [line.get_color() for line in ax.lines[:len(sample_sets)]]
+        for line in list(ax.lines[:len(sample_sets)]):
+            line.remove()
+
+        ymax = 0
+        for mc, color in zip(sample_sets, colors):
+            values = mc.samples[:, mc.index[name]]
+            counts, _ = np.histogram(values, bins=edges, weights=mc.weights)
+            if counts.sum() == 0:
+                continue
+            density = counts / (mc.weights.sum() * np.diff(edges))
+            ymax = max(ymax, density.max())
+            ax.stairs(density, edges, color=color, linewidth=1.5)
+        ax.set_xlim(xmin, xmax)
+        if ymax:
+            ax.set_ylim(0, 1.1 * ymax)
+
+
 def plot_corner(full_run_dirs, labels, 
                 params_to_plot=None, 
                 params_NOT_to_plot=None,
@@ -133,10 +183,7 @@ def plot_corner(full_run_dirs, labels,
         run_samples1, par_names1, weights1, \
         loglikes1, samples1, mask1, no_plot1 = read_post(
             full_run_path1, 
-            params_NOT_to_plot,
-            # percentile=percentile,
-            # equal_weights=change_to_equal_weights_in_case, 
-            # force_to_use_weights=force_to_use_weights
+            params_NOT_to_plot
             )
         
         par_names1 = run_samples1[0,  2:]
@@ -151,19 +198,13 @@ def plot_corner(full_run_dirs, labels,
         run_samples1, par_names1, weights1, \
         loglikes1, samples1, mask1, no_plot1 = read_post(
             full_run_path1, 
-            params_NOT_to_plot,
-            # percentile=percentile,
-            # equal_weights=change_to_equal_weights_in_case, 
-            # force_to_use_weights=force_to_use_weights
+            params_NOT_to_plot
             )
         
         run_samples2, par_names2, weights2, \
         loglikes2, samples2, mask2, no_plot2 = read_post(
             full_run_path2, 
-            params_NOT_to_plot,
-            # percentile=percentile,
-            # equal_weights=change_to_equal_weights_in_case, 
-            # force_to_use_weights=force_to_use_weights
+            params_NOT_to_plot
             )
     
         # Step 2.1 Complete param of posteriors (Optional)
@@ -321,29 +362,8 @@ def plot_corner(full_run_dirs, labels,
             ]
         latex_names = latex_names[latex_names_idx1]
     
-    # (Optional 1) Special limits of g1/g2 priors
-    # g1_idx_in_sample1 = list(par_names1).index('shared_params-g1')
-    # g2_idx_in_sample1 = list(par_names1).index('shared_params-g2')
-    # good_idx_sample1 = [bool(
-    #     (samples1[i, g1_idx_in_sample1] > -0.2) and 
-    #     (samples1[i, g1_idx_in_sample1] <  0.2) and 
-    #     (samples1[i, g2_idx_in_sample1] > -0.2) and 
-    #     (samples1[i, g2_idx_in_sample1] <  0.2)
-    #     for i in range(len(samples1))
-    #     )]
-    # mask1 &= good_idx_sample1
-    # if len(full_run_dirs) > 1: # not only one post
-    #     g1_idx_in_sample2 = list(par_names2).index('shared_params-g1')
-    #     g2_idx_in_sample2 = list(par_names2).index('shared_params-g2')
-    #     good_idx_sample2 = [bool(
-    #         (samples2[i, g1_idx_in_sample2] > -0.2) and 
-    #         (samples2[i, g1_idx_in_sample2] <  0.2) and 
-    #         (samples2[i, g2_idx_in_sample2] > -0.2) and 
-    #         (samples2[i, g2_idx_in_sample2] <  0.2))
-    #         for i in range(len(samples2)
-    #         )]
-    #     mask2 &= good_idx_sample2
-    
+    prior_ranges = get_prior_ranges(par_names1, fit_par1)
+
     # Step 5. Pack in getdist/MCSamples
     mc1 = getdist.MCSamples(
         names    = par_names1,
@@ -351,6 +371,7 @@ def plot_corner(full_run_dirs, labels,
         loglikes = loglikes1[mask1],
         samples  = samples1[ mask1],
         labels   = latex_names, 
+        ranges   = prior_ranges,
         )
     if len(full_run_dirs) > 1: # not only one post
         mc2 = getdist.MCSamples(
@@ -359,6 +380,7 @@ def plot_corner(full_run_dirs, labels,
             loglikes = loglikes2[mask2],
             samples  = samples2[ mask2],
             labels   = latex_names, 
+            ranges   = get_prior_ranges(par_names2, fit_par1),
             )
     
     # Step 6. Plot settings
@@ -398,11 +420,11 @@ def plot_corner(full_run_dirs, labels,
                 contour_args  = contour_alphas,
                 title_limit   = 1, # 1σ
                 title_fmt     = '.2f', 
-                smooth1d = 0, # bypass KDE smoother
-                smooth2d = 0, # bypass KDE smoother
                 markers=true_dict,
                 marker_args={'color': 'red', 'ls': '--', 'lw': 1.2},
                 )
+            plot_raw_1d_histograms(getdist_plotter, [mc1], par_names1,
+                                   prior_ranges)
             
             post_corner_hist(getdist_plotter, latex_names, no_plot1, no_plot2, 
                              par_names1=par_names1, par_names2=None, 
@@ -427,11 +449,11 @@ def plot_corner(full_run_dirs, labels,
                 contour_args  = contour_alphas,
                 title_limit   = 1, # 1σ
                 title_fmt     = '.2f', 
-                smooth1d = 0, # bypass KDE smoother
-                smooth2d = 0, # bypass KDE smoother
                 markers  = true_dict,
                 marker_args={'color': 'red', 'ls': '--', 'lw': 1.2},
                 )
+            plot_raw_1d_histograms(getdist_plotter, [mc1, mc2], par_names1,
+                                   prior_ranges)
             post_corner_hist(getdist_plotter, latex_names, no_plot1, no_plot2, 
                              par_names1=par_names1, par_names2=par_names2, 
                              mc1=mc1, mc2=mc2)
@@ -442,6 +464,7 @@ def plot_corner(full_run_dirs, labels,
     # contours will fail
     else: # 3.1. DO NOT plot 1st post1
         if no_plot2 is not True: # 3.2. But plot 2nd post
+            true_dict = dict(zip(par_names2, true_values)) if true_values is not None else None
             getdist_plotter.triangle_plot(mc2, 
                 filled        = True, 
                 legend_labels = ['B: '+label2+'\n< A: No posterior >'],
@@ -449,11 +472,11 @@ def plot_corner(full_run_dirs, labels,
                 contour_args  = contour_alphas,
                 title_limit   = 1, # 1σ
                 title_fmt     = '.2f', 
-                smooth1d = 0, # bypass KDE smoother
-                smooth2d = 0, # bypass KDE smoother
                 markers  = true_dict,
                 marker_args = {'color': 'red', 'ls': '--', 'lw': 1.2},
                 )
+            plot_raw_1d_histograms(getdist_plotter, [mc2], par_names2,
+                                   get_prior_ranges(par_names2, fit_par1))
             post_corner_hist(getdist_plotter, latex_names, no_plot1, no_plot2, 
                              par_names1=None, par_names2=par_names2, 
                              mc1=None, mc2=mc2)
@@ -484,7 +507,7 @@ def post_corner_hist(getdist_plotter, latex_names, no_plot1, no_plot2,
                 fontsize=12
             )
             ax.tick_params(labelsize=8, top=True, labeltop=True)
-            ax.grid(linestyle=':', axis='x', alpha=1)
+            # ax.grid(linestyle=':', axis='x', alpha=1)
     
     # Plot 1 disabled + Plot 2 enabled
     elif (no_plot1 is True) & (no_plot2 is not True):
@@ -500,7 +523,7 @@ def post_corner_hist(getdist_plotter, latex_names, no_plot1, no_plot2,
                 fontsize=12
             )
             ax.tick_params(labelsize=8, top=True, labeltop=True)
-            ax.grid(linestyle=':', axis='x', alpha=1)
+            # ax.grid(linestyle=':', axis='x', alpha=1)
     
     # Both plots are enabled
     else:
@@ -518,7 +541,7 @@ def post_corner_hist(getdist_plotter, latex_names, no_plot1, no_plot2,
                 fontsize=12
             )
             ax.tick_params(labelsize=8, top=True, labeltop=True)
-            ax.grid(linestyle=':', axis='x', alpha=1)
+            # ax.grid(linestyle=':', axis='x', alpha=1)
         
     # Step 8. More 2D contours settings
     par_names1 = par_names1 if par_names2 is None else par_names2
@@ -528,7 +551,7 @@ def post_corner_hist(getdist_plotter, latex_names, no_plot1, no_plot2,
             ax.tick_params(labelsize=12)
             ax.xaxis.label.set_size(16)
             ax.yaxis.label.set_size(16)
-            ax.grid(linestyle=':', alpha=1)
+            # ax.grid(linestyle=':', alpha=1)
     return
 
 
