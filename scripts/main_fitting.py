@@ -116,12 +116,20 @@ parser.add_argument(
     help="Slurm script for walltime fallback; defaults to KL_JOB_SCRIPT.",
 )
 
+parser.add_argument(
+    "--skip_spec",
+    type=list,
+    default=None,
+    help="Indices of spectra to be skipped; defaults to None.",
+)
+
 args = parser.parse_args()
 
 slit_id    = args.slit_id
 run_number = args.run
 is_test    = args.test
 use_parallel = args.parallel
+skip_spec_idx = args.skip_spec
 
 
 # -----------------------------------------------------------------------
@@ -168,6 +176,13 @@ try:
 except FileNotFoundError:
     print("\033[43mWARNING:\033[0m " + f"PKL file not found at {data_info_path}. Skipped.")
     import sys; sys.exit(0)
+
+# If needed, remove some spec stamps from fitting
+skip_spec_idx = [0, 1, 3]
+if skip_spec_idx is not None:
+    for idx in skip_spec_idx:
+        data_info["spec"].pop(idx)
+        print(f"As you requested, spectra of spec_idx {idx} has been removed.")
 
 # Historic error: par_fit -> fid_params. Rename for clarity.
 if "par_fit" in data_info:
