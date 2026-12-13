@@ -87,7 +87,7 @@ parser.add_argument(
     "--slitID",
     dest="slit_id",
     type=int,
-    default=13,
+    default=18,
     help="Real slit index. Default: 1",
 )
 
@@ -257,7 +257,11 @@ nautilus_sampler = NautilusSampler(
 print("\nSampler priors:")
 
 for parameter, prior in nautilus_sampler.config.params.prior.items():
-    print(f"  {parameter}: {prior}")
+    if isinstance(prior, list):
+        print(f"  {parameter}: {prior}")
+    else: 
+        print(f"  {parameter}: loc = {10**prior.kwds['loc']:.1f} (norm),", 
+              f"scale = {10**prior.kwds['scale']:.2f} (norm log10)")
 
 # -----------------------------------------------------------------------
 # 3. Run the Nautilus sampler
