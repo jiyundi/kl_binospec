@@ -30,6 +30,7 @@ import os
 os.environ.setdefault("OMP_NUM_THREADS", "1")
 
 import argparse
+from collections import Counter
 import json
 import time
 from pathlib import Path
@@ -118,9 +119,10 @@ parser.add_argument(
 
 parser.add_argument(
     "--skip_spec",
-    type=list,
-    default=None,
-    help="Indices of spectra to be skipped; defaults to None.",
+    nargs="*",
+    type=int,
+    default=[],
+    help="Original zero-based PKL spectrum indices to exclude. Usage example: --skip_spec 0 2 5",
 )
 
 args = parser.parse_args()
@@ -177,19 +179,32 @@ except FileNotFoundError:
     print("\033[43mWARNING:\033[0m " + f"PKL file not found at {data_info_path}. Skipped.")
     import sys; sys.exit(0)
 
-# If needed, remove some spec stamps from fitting
-skip_spec_idx = [0, 1, 3]
-if skip_spec_idx is not None:
-    for idx in skip_spec_idx:
-        data_info["spec"].pop(idx)
-        print(f"As you requested, spectra of spec_idx {idx} has been removed.")
+# Remove specified spec by original PKL indices.
+# Now we test if skip_spec_idx has illegal values
+original_spec = data_info["spec"]
+invalid_indices = sorted(set(skip_spec_idx) - set(range(len(original_spec))))
+if invalid_indices:
+    raise ValueError(f"Invalid original spectrum indices: {invalid_indices}")
+
+# Remove the specified spectra
+skip_spec_set = set(skip_spec_idx)
+data_info["spec"] = [spec for i, spec in enumerate(original_spec)
+                     if i not in skip_spec_set]
+
+# Test if skip_spec_idx has excluded all spectra
+if not data_info["spec"]:
+    raise ValueError("All spectra were excluded; at least one is required.")
+
+# Print the info
+for idx in sorted(skip_spec_set):
+    print(f"Excluded original PKL spectrum index {idx}.")
 
 # Historic error: par_fit -> fid_params. Rename for clarity.
 if "par_fit" in data_info:
     data_info["fid_params"] = Parameters._unflatten(data_info.pop("par_fit"))
 
 # Recover wcs(galsim.wcs) from ap_wcs
-ap_wcs  = data_info['image']['meta']['ap_wcs']
+ap_wcs = data_info['image']['meta']['ap_wcs']
 data_info['image']['meta']['wcs'] = galsim.AstropyWCS(wcs=ap_wcs)
 
 # -----------------------------------------------------------------------
@@ -217,7 +232,7 @@ for spec_idx, spectrum in enumerate(data_info["spec"]):
     plot_lpf_diagnostics(
         lpf, spectrum["data"], spectrum["mask"],
         wavelength=spectrum["meta"]["lambda_grid"],
-        line=spectrum["meta"]["line_species"],
+        line=spectrum["meta"]["line_species"], # Just meaning ONE line (e.g. Hb, O2, or other)
         row_background=line_profile[0]["bkg"],
         filename=str(
             diagnostic_folder / f"LPF_slit{slit_id:03d}_line{spec_idx}.png"
@@ -234,6 +249,26 @@ with fiducial_yaml.open("r", encoding="utf-8") as file:
 with fitting_yaml.open("r", encoding="utf-8") as file:
     fitting_params = yaml.safe_load(file)
 
+# Based on the data spec list (requested and removed by user, if any),
+# rewrite triplet-specific fitting parameters (e.g. I01_spec1, I01_spec2, I01_spec3).
+line_counts = Counter(spec["meta"]["line_species"] for spec in data_info["spec"])
+if "line_params" in fitting_params:
+
+    # Take out the line_params ready to rewrite
+    line_template = fitting_params.pop("line_params")
+
+    # For each emission line:
+    for line, count in line_counts.items():
+
+        # Find the number of spectra for this line (e.g. 2 for Hb) and 
+        # rewrite the fitting parameters for this line
+        fitting_params[f"{line}_params"] = {
+            name: setting for name, setting in line_template.items()
+            if not ("_spec" in name and name.rsplit("_spec", 1)[-1].isdigit()
+                    and int(name.rsplit("_spec", 1)[-1]) > count)
+        }
+
+# This variable will find emission lines from spectra (after removal, if any)
 line_species = [
     spectrum["meta"]["line_species"]
     for spectrum in data_info["spec"]

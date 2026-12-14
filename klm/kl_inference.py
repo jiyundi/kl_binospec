@@ -1,4 +1,5 @@
 import numpy as np
+from collections import Counter
 from scipy.ndimage import binary_erosion
 
 from klm.parameters import Parameters
@@ -240,65 +241,47 @@ class KLInference():
         Returns:
         - chi2 (float): The calculated chi-squared of the slit data.
         '''
-        chi2     = 0
-        lines    = list(dict.fromkeys(self.config.galaxy_params.line_species))
-        n_lines  = len(lines)
-        n_sets   = len(self.spec_model) // n_lines
-        
-        for j_line in range(n_lines):
-            line = lines[j_line]
-            for i in range(n_sets):
-                
-                # Multi spec may have various I0 due to exposure
-                key_correct   = ['I01', 'bkg_level', 'f1_1', 'f1_2']
-                doublet_lines = ['O2']
-                if line in doublet_lines:
-                    key_correct.append('I02')
-                    key_correct.append('f2_1')
-                    key_correct.append('f2_2')
-                    
-                suffix = f'_spec{i+1}'
-                for key in key_correct:
-                    full_key_name = key + suffix
-                    pars[f'{line}_params'][key] = pars[f'{line}_params'][full_key_name]
-                
-                this_line_dict = {**pars['shared_params'], **pars[f'{line}_params']}
-                
-                spec_i = j_line * n_sets + i
+        chi2 = 0
+        seen_per_line = Counter()
+        for spec_i, model in enumerate(self.spec_model):
+            line = self.meta_spec[spec_i]['line_species']
+            seen_per_line[line] += 1
+            suffix = f'_spec{seen_per_line[line]}'
 
-                fit_type = self.config.likelihood.isFitSpec
-                if fit_type is True: fit_type = 'spec' # default value
-                
-                if fit_type not in ('rotation_curve', 'spec'): # , 'spec_and_rotation_curve'
-                    raise ValueError(f'Invalid isFitSpec: {fit_type}')
+            # Sampled parameters: par with suffix (e.g. I01_spec2).
+            # In-equation parameters: general name with NO suffix (e.g. I01) in likelihood equation.
+            # Goal: Specify which spec the intensity from par should enter in which likelihood equation 
+            #       (e.g. I01_spec2 -> I01 in spec2 likelihood equation).
+            # Motivation: Different observations of the same line have separate intensity
+            #             and background parameters, numbered in retained data order.
+            key_correct = ['I01', 'bkg_level', 'f1_1', 'f1_2']
+            if line == 'O2':
+                key_correct += ['I02', 'f2_1', 'f2_2']
+            for key in key_correct:
+                pars[f'{line}_params'][key] = pars[f'{line}_params'][key + suffix]
 
-                chi2_one_spec = 0.0
+            this_line_dict = {**pars['shared_params'], **pars[f'{line}_params']}
+            fit_type = self.config.likelihood.isFitSpec
+            if fit_type is True:
+                fit_type = 'spec'
+            if fit_type not in ('rotation_curve', 'spec'):
+                raise ValueError(f'Invalid isFitSpec: {fit_type}')
 
-                if 'rotation_curve' in fit_type:
-                    data_k     = self.data_k[spec_i].astype(float)
-                    data_k_err = self.data_k_err[spec_i].astype(float)
-                    mask_k     = self.mask_k[spec_i].astype(bool)
-
-                    model_k = self.spec_model[spec_i].get_observable(
-                        this_line_dict, return_type='rotation_curve'
-                    )
-
-                    chi2_one_spec += self._loglike_one_rotation_curve(
-                        data_k, mask_k, data_k_err, model_k
-                    )
-
-                if 'spec' in fit_type:
-                    data_spec = self.data_spec[spec_i]
-                    mask_spec = self.mask_spec[spec_i]
-                    var_total = self.var_spec[spec_i] # Considered total. See "spec_total_var" in line_pipeline.py
-
-                    model_spec = self.spec_model[spec_i].get_observable(this_line_dict)
-
-                    chi2_one_spec += self._loglike_one_slit(
-                        data_spec, mask_spec, var_total, model_spec
-                    )
-                
-                chi2 += chi2_one_spec
+            if fit_type == 'rotation_curve':
+                data_k = self.data_k[spec_i].astype(float)
+                data_k_err = self.data_k_err[spec_i].astype(float)
+                mask_k = self.mask_k[spec_i].astype(bool)
+                model_k = model.get_observable(
+                    this_line_dict, return_type='rotation_curve')
+                chi2 += self._loglike_one_rotation_curve(
+                    data_k, mask_k, data_k_err, model_k)
+            else:
+                data_spec = self.data_spec[spec_i]
+                mask_spec = self.mask_spec[spec_i]
+                var_total = self.var_spec[spec_i]
+                model_spec = model.get_observable(this_line_dict)
+                chi2 += self._loglike_one_slit(
+                    data_spec, mask_spec, var_total, model_spec)
                 
         return chi2
 

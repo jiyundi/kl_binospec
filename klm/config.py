@@ -36,19 +36,20 @@ class Config():
             self.likelihood.apply_rhl_constraint = True
         else:
             self.likelihood.apply_rhl_constraint = False
-            # print('Note config.py: Not applying r_hl_bulge < r_hl_disk.')
-            
-        line_species = config_dict['galaxy_params']['line_species']
-        num_spectra  = max(Counter(line_species).values())
-        line         = line_species[0]
-        for i in range(1, num_spectra+1):
-            if all(f'{line}_params-{p}_spec{i}' in self.params.names for p in ['I01', 'bkg_level']):
-                self.likelihood.apply_line_flux_constraint = True
-                self.likelihood.apply_which_line_flux_constraint = line_species
-                self.likelihood.num_spectra = num_spectra
-            else:
-                self.likelihood.apply_line_flux_constraint = False
-                # print('Note config.py: Not applying flux > bkg constraint.')
+
+        # The number of spectra for each line, e.g., {'O3a': 2, 'O3b': 1, 'Hb': 1}
+        line_counts = Counter(config_dict['galaxy_params']['line_species'])
+
+        # This is for self.config.likelihood.line_flux_constraint_keys in nautilus_sampler.py
+        self.likelihood.line_flux_constraint_keys = [
+            (line, i)
+            for line, count in line_counts.items()
+            for i in range(1, count + 1)
+            if all(f'{line}_params-{p}_spec{i}' in self.params.names
+                   for p in ('I01', 'bkg_level'))
+        ]
+        self.likelihood.apply_line_flux_constraint = bool(
+            self.likelihood.line_flux_constraint_keys)
         
 
     def init_galaxy_params(self, config_dict):
@@ -67,8 +68,6 @@ class Config():
                 self.galaxy_params.line_species = [line_species]
 
             elif isinstance(line_species, list):
-                # if len(line_species)>1:
-                #     assert all(x==line_species[0] for x in line_species), 'Can only fit multi-slit obs. of same emission line'
                 self.galaxy_params.line_species = line_species
 
             self.galaxy_params.line_profile_path = galaxy_params.get('line_profile_path', None)
@@ -121,15 +120,11 @@ class Config():
             b = TFprior.get('b', None)
             self.set_sigmaTF(TFprior)
 
-            # log10_Mstar     = self.galaxy_params.log10_Mstar
-            # log10_Mstar_err = self.galaxy_params.log10_Mstar_err
-
             self.TFprior.log10_vTF = eval(TFprior['relation'])
             self.TFprior.a = a
             self.TFprior.b = b
 
         else:
-            # print('Note config.py: TF prior not specified. Using default values.')
             self._init_TF_relation()
     
     def init_truevalues(self, config_dict):
@@ -203,7 +198,19 @@ class Config():
         doub_pars      = ['v_0_2','dx_vel_2','dy_vel_2','I02','f2_0','f2_1','f2_2']
         doub_pars_twin = ['v_0',  'dx_vel',  'dy_vel',  'I01','f1_0','f1_1','f1_2']
         doublet_lines  = ['O2', 'O2a', 'O2b']
+
+        # Counter(...) = The number of spectra for each line
+        #                E.g. {'O3a': 2, 'O3b': 1, 'Hb': 1}
+        # count = The number of spectra for this line
+        count = Counter(self.galaxy_params.line_species)[line]
+        
         for p in line_params.keys(): 
+            if '_spec' in p and p.rsplit('_spec', 1)[-1].isdigit() and int(p.rsplit('_spec', 1)[-1]) > count:
+                # Above p needs to be checked because of "_specX"
+                # Check "_specX": X is a number
+                # If X > count, DO NOT include p in the fit by using "continue".
+                continue
+            
             this_prior = line_params[p].get('prior', None)
             latex_name = line_params[p].get('latex_name', p)
 
@@ -333,8 +340,6 @@ class Config():
             TF_relation_str = '(log10_Mstar - a) / b'
             log10_vTF = eval(TF_relation_str)
             self.TFprior.sigmaTF = (sigmaTF_intr**2 + (log10_Mstar_err/b)**2)**0.5
-            # print(f'Config.py: log10_vTF = {log10_vTF:.5f} (expect: 2.3404772917671366)')
-            # print(f'Config.py: sigmaTF = {self.TFprior.sigmaTF:.5f} (expect: 0.0662413442842048)')
 
         self.TFprior.a = a
         self.TFprior.b = b
@@ -342,16 +347,9 @@ class Config():
         self.TFprior.log10_vTF = log10_vTF
         self.TFprior.TF_relation_str = TF_relation_str
 
-        # if self.config.verbose:
-        #     print('\n')
-        #     print('Initializing TFR...')
-        #     print(f'Stellar Mass is 10^{log10_Mstar:.2f}')
-        #     print(f'log10_v prior at {self.TFprior.log10_vTF:0.2f} dex')
-
     def __repr__(self):
         config_str = repr(self)
-        # return the string
-        return config_str
+        return config_str # return the string
 
     def set_sigmaTF(self, TFprior):
         # Check if sigmaTF is set

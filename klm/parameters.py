@@ -80,7 +80,9 @@ class Parameters():
         if type(line_species)!=list:
             line_species = [line_species]
         
-        num_spectra = max(Counter(line_species).values())
+        # Counter(...) = The number of spectra for each line
+        #                E.g. {'O3a': 2, 'O3b': 1, 'Hb': 1}
+        line_counts = Counter(line_species)
         
         doublet_lines = ['O2']
         
@@ -107,7 +109,7 @@ class Parameters():
                 params[f'{line}_params']['f2_1']     = 1
                 params[f'{line}_params']['f2_2']     = 1
                 
-            for i in range(1, num_spectra+1):
+            for i in range(1, line_counts[line]+1):
                 suffix  = f'_spec{i}'
                 prm_add = {'I01':    None, 'bkg_level': None, 
                            'dx_vel': None, 'dy_vel':    None,
@@ -141,6 +143,13 @@ class Parameters():
                 if key in self.params.keys():
                     new_params = input_params[key]
                     for name, value in new_params.items():
+                        
+                        if '_spec' in name and name.rsplit('_spec', 1)[-1].isdigit() and name not in self.params[key]:
+                            # Above "name" needs to be checked because of "_specX"
+                            # Check "_specX": X is a number
+                            # If X > count, DO NOT update "name" with a fiducial value.
+                            continue
+                        
                         if self.print_updates: 
                             print(f'Updating {name:10} in {key}: {name:10} = {value}')
                         self.params[key][name] = value
@@ -153,6 +162,10 @@ class Parameters():
                             self_params_key = f'{line}_params'
                             new_params = input_params['line_params']
                             for name, value in new_params.items():
+                                
+                                if '_spec' in name and name.rsplit('_spec', 1)[-1].isdigit() and name not in self.params[self_params_key]:
+                                    continue
+                                
                                 if self.print_updates: print(f'Updating {name:15} in {self_params_key}: {name:15} = {value}')
                                 self.params[self_params_key][name] = value
                 

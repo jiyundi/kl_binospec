@@ -174,12 +174,10 @@ class NautilusSampler(KLInference):
             return -1e100 * (1 - constraint_vcirc)
         
         # Background < flux constraint
-        if self.config.likelihood.apply_line_flux_constraint == True:
-            n_spec = self.config.likelihood.num_spectra
-            lines  = self.config.likelihood.apply_which_line_flux_constraint
-            for i in range(1, n_spec+1):
-                this_I01 = pars[f'{lines[0]}_params'][f'I01_spec{i}']
-                this_bkg = pars[f'{lines[0]}_params'][f'bkg_level_spec{i}']
+        if self.config.likelihood.apply_line_flux_constraint:
+            for line, i in self.config.likelihood.line_flux_constraint_keys:
+                this_I01 = pars[f'{line}_params'][f'I01_spec{i}']
+                this_bkg = pars[f'{line}_params'][f'bkg_level_spec{i}']
                 if this_I01 < this_bkg:
                     return -1e100 * (1 - (this_I01 - this_bkg))
 
