@@ -23,7 +23,8 @@ from matplotlib.pyplot import MultipleLocator
 from klm.safe_plot import setup; setup()   # must come before any plt call
 from core.find_snr import snr_estimate
 from core.doublet_utils import deduplicate_ordered
-from core.fitting_result_utils import complete_fit_params
+from core.fitting_result_utils import complete_flattened_fit_params
+from klm.parameters import Parameters
 
 # ── matplotlib font config ────────────────────────────────────────────────────
 plt.style.use('default')
@@ -254,8 +255,8 @@ def plot_obs_fit_res(
 
     # (0.3) Normalise fitting_par to flat form if a nested dict was passed in
     if 'shared_params' in fitting_par:
-        fitting_par = complete_fit_params(
-            fitting_par,
+        fitting_par = complete_flattened_fit_params(
+            Parameters._flatten(fitting_par, level=1),
             inference.config.galaxy_params.line_species,
         )
 

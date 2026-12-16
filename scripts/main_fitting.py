@@ -295,7 +295,7 @@ for parameter, prior in nautilus_sampler.config.params.prior.items():
     if isinstance(prior, list):
         print(f"  {parameter}: {prior}")
     else: 
-        print(f"  {parameter}: loc = {10**prior.kwds['loc']:.1f} (norm),", 
+        print(f"  {parameter}: loc = {10**prior.kwds['loc']:.1f} (km/s),", 
               f"scale = {10**prior.kwds['scale']:.2f} (norm log10)")
 
 # -----------------------------------------------------------------------
@@ -466,7 +466,7 @@ if not is_test:
 
 if not is_test:
     print(
-        "Plotting posterior marginal-mode comparison with "
+        "Plotting posterior median comparison with "
         "the observed spectrum/image."
     )
 
@@ -488,7 +488,7 @@ if not is_test:
     representative_fit_dict = (
         nautilus_sampler.params.gen_param_dict(
             fitting_parameter_template.keys(),
-            mode_dict.values(),
+            median_dict.values(),
         )
     )
 

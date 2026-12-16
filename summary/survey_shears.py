@@ -6,6 +6,7 @@ from astropy.cosmology import FlatLambdaCDM
 from pathlib import Path
 from adjustText import adjust_text
 import yaml
+import argparse
 from scipy.integrate import cumulative_trapezoid
 from scipy.stats import gaussian_kde
 
@@ -47,6 +48,13 @@ def read_shear_posterior(path):
     if valid.sum() < 3:
         raise ValueError(f'{path}: too few valid weighted shear samples')
     return weights[valid], g1[valid], g2[valid]
+
+
+def shear_posterior_passes_edge_check(samples, prior):
+    """Apply survey_progress.select_g1g2_post's 40-bin, 1-sigma edge rule."""
+    hist, _ = np.histogram(samples, bins=40, range=(prior['min'], prior['max']))
+    peak = hist.max()
+    return peak > 0 and max(hist[0], hist[-1]) / peak <= np.exp(-0.5)
 
 
 def transformed_shear(weights, g1, g2, theta):
@@ -94,7 +102,7 @@ def geometric_mean_posterior_quantiles(samples_and_weights, prior_bounds,
 def plot_binned_posteriors(arr_shears, posterior_by_slit,
                            xlim=(-0.2*np.sqrt(2), 0.2*np.sqrt(2)), 
                            binsize=2, # arcmin
-                           output_dir=None):
+                           output_dir=None, components=('gt', 'gx')):
     """Plot each slit's weighted 1D KDE and the normalized geometric mean.
 
     Uses the same calibrated samples and radial bins as the shear profile.
@@ -116,8 +124,9 @@ def plot_binned_posteriors(arr_shears, posterior_by_slit,
     plot_grid = np.linspace(*xlim, 1001)
     paths = []
     for r_low, slits in sorted(groups.items()):
-        fig, axes = plt.subplots(1, 2, figsize=(6, 4), sharex=True)
-        for ax, kind in zip(axes, ('gt', 'gx')):
+        fig, axes = plt.subplots(1, len(components), figsize=(3 * len(components), 4),
+                                 sharex=True, squeeze=False)
+        for ax, kind in zip(axes[0], components):
             value_index, bound_index = (1, 3) if kind == 'gt' else (2, 4)
             samples_and_weights = [(posterior[value_index], posterior[0])
                                    for _, posterior in slits]
@@ -125,7 +134,7 @@ def plot_binned_posteriors(arr_shears, posterior_by_slit,
             quantiles, mean_grid, mean_density = geometric_mean_posterior_quantiles(
                 samples_and_weights, bounds, return_density=True)
 
-            if r_low == 8 and kind == "gt":
+            if r_low == 8 and kind == "gt" and len(slits) > 1:
                 kdes = [
                     gaussian_kde(values, weights=weights)
                     for values, weights in samples_and_weights
@@ -510,7 +519,7 @@ def _draw_shear_column(fig, gs, col, kind,
                 (v[4][1], # slit_posteriors[1] = gt samples
                  v[4][0]) # slit_posteriors[0] = gt weights
                  for v in vals_and_errs
-            ],weights, gt_samples, gx_samples, gt_bounds, gx_bounds
+            ],
             prior_bounds=[
                 v[4][3] # slit_posteriors[3] = gt prior bounds
                 for v in vals_and_errs
@@ -778,6 +787,25 @@ def scale_calc(z, H0, Omega_M):
 
 
 if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description='Plot calibrated shear posteriors')
+    parser.add_argument('--posterior-bin', nargs=2, type=float, metavar=('LOW', 'HIGH'),
+                        help='Only read and plot calibrated gt posteriors in [LOW, HIGH) arcmin')
+    parser.add_argument('--list-only', action='store_true',
+                        help='List the post.txt files needed for --posterior-bin')
+    parser.add_argument('--recheck-posteriors', action='store_true',
+                        help='For a single bin, recheck g1/g2 prior edges using current post.txt files')
+    args = parser.parse_args()
+    if args.list_only and args.posterior_bin is None:
+        parser.error('--list-only requires --posterior-bin')
+    if args.recheck_posteriors and args.posterior_bin is None:
+        parser.error('--recheck-posteriors requires --posterior-bin')
+    if args.posterior_bin is not None and args.posterior_bin[0] >= args.posterior_bin[1]:
+        parser.error('--posterior-bin requires LOW < HIGH')
+    if args.posterior_bin is not None:
+        low, high = args.posterior_bin
+        if not (np.isclose(low % 2, 0) and np.isclose(high - low, 2)):
+            parser.error('--posterior-bin must match one 2-arcmin bin (e.g. 8 10)')
+
     U14_BETA_AVG = 0.79
     cluster_centerRA  =  ( ( 2)+(48)/60+( 3.3)/3600 )*15
     cluster_centerDEC = -( ( 3)+(31)/60+(46.4)/3600 )
@@ -820,7 +848,47 @@ if __name__ == '__main__':
     
     # mask_deleted = [(num not in slits_to_delete) for num in array[2:, 0].astype(int)]
     
-    g_cat_good_g1g2 = array[np.r_[True, True,  mask_good_g1g2]]
+    if args.recheck_posteriors:
+        if not all(name in headers for name in ('skyline_status', 'fit_status')):
+            parser.error('--recheck-posteriors requires skyline_status and fit_status columns')
+        candidate_mask = (
+            (array[2:, headers['skyline_status']] == 'ok') &
+            (array[2:, headers['fit_status']] != 'no_redshift'))
+    else:
+        candidate_mask = mask_good_g1g2
+    g_cat_candidates = array[np.r_[True, True, candidate_mask]]
+
+    if args.posterior_bin is not None:
+        low, high = args.posterior_bin
+        selected = []
+        for row in g_cat_candidates[2:]:
+            if not (pd.notna(row[15]) and pd.notna(row[16])):
+                continue
+            RA, DEC = float(row[15]), float(row[16])
+            radius = 60 * np.hypot(RA - cluster_centerRA, DEC - cluster_centerDEC)
+            if low <= radius < high:
+                selected.append(int(row[0]))
+        if not selected:
+            parser.error(f'No qualified slits in [{low}, {high}) arcmin')
+        print(f'Candidate slits in [{low:g}, {high:g}) arcmin: {selected}')
+        post_paths = [Path(__file__).resolve().parent.parent / 'scripts' /
+                      f'Slit_{slit_id:03d}' / 'post.txt' for slit_id in selected]
+        for path in post_paths:
+            print(f'{"present" if path.is_file() else "missing"}: {path}')
+        if args.list_only:
+            raise SystemExit(0)
+        required = {int(row[0]) for row in array[2:][mask_good_g1g2]}
+        missing = [path for slit_id, path in zip(selected, post_paths)
+                   if not path.is_file() and
+                   (not args.recheck_posteriors or slit_id in required)]
+        if missing:
+            parser.error('Missing posterior files:\n' + '\n'.join(map(str, missing)))
+        if args.recheck_posteriors:
+            optional_missing = [slit_id for slit_id, path in zip(selected, post_paths)
+                                if not path.is_file()]
+            if optional_missing:
+                print(f'No local post.txt; skipped additional candidates: {optional_missing}')
+        selected = set(selected)
     
     # Create a table to store:
     columns  = ['slitID', 'z', 'RA', 'DEC', 'radius', 'theta_rad', 
@@ -833,16 +901,27 @@ if __name__ == '__main__':
     posterior_by_slit = {}
     excel_results = {}
     
-    for i, source_index in enumerate(np.flatnonzero(mask_good_g1g2)):
+    for i, source_index in enumerate(np.flatnonzero(candidate_mask)):
         # Calculate galaxy's position angle w.r.t. CLUSTER CENTER
-        slit_id = g_cat_good_g1g2[2+i,  0]
-        z       = np.nanmean(g_cat_good_g1g2[2+i, [5, 8, 11]])
-        RA, DEC = g_cat_good_g1g2[2+i, 15], g_cat_good_g1g2[2+i, 16]
+        slit_id = g_cat_candidates[2+i,  0]
+        if args.posterior_bin is not None and int(slit_id) not in selected:
+            continue
+        z       = np.nanmean(g_cat_candidates[2+i, [5, 8, 11]])
+        RA, DEC = g_cat_candidates[2+i, 15], g_cat_candidates[2+i, 16]
 
         # Guess your location of the posterior.
         post_path = (Path(__file__).resolve().parent.parent / 'scripts' /
                      f'Slit_{int(slit_id):03d}' / 'post.txt')
+        if args.recheck_posteriors and not post_path.is_file():
+            continue
         weights, g1_samples, g2_samples = read_shear_posterior(post_path)
+        if args.recheck_posteriors:
+            g1_ok = shear_posterior_passes_edge_check(g1_samples, g1_prior)
+            g2_ok = shear_posterior_passes_edge_check(g2_samples, g2_prior)
+            print(f'Slit {int(slit_id):03d}: g1={"ok" if g1_ok else "bad"}, '
+                  f'g2={"ok" if g2_ok else "bad"}')
+            if not (g1_ok and g2_ok):
+                continue
         g1_q = weighted_quantiles(g1_samples, weights)
         g2_q = weighted_quantiles(g2_samples, weights)
 
@@ -891,6 +970,18 @@ if __name__ == '__main__':
                                  g1, g1_err, g2, g2_err, 
                                  gt, gt_err, gx, gx_err]],
                                axis=0)
+
+    if args.posterior_bin is not None:
+        if not posterior_by_slit:
+            parser.error('No slit passed the current posterior edge checks')
+        print(f'Included slits: {sorted(posterior_by_slit)}')
+        output_dir = None
+        if args.recheck_posteriors:
+            output_dir = Path(__file__).resolve().parent / 'binned_posterior_diagnostics' / 'temporary_recheck'
+        paths = plot_binned_posteriors(arr_shears, posterior_by_slit,
+                                       output_dir=output_dir, components=('gt',))
+        print(f'Saved {paths[0]}')
+        raise SystemExit(0)
 
     # Save shear catalog
     # Append results to a copy of the source workbook, keeping its other sheets and charts.
